@@ -7,7 +7,7 @@
     <meta name="description" data-i18n="metaDesc" content="KimiCodeBar 是 Windows 系统托盘上的 Kimi Code 用量监控工具：7 天 / 5 小时双窗口配额、加油包余额、本机 Token 消耗，托盘图标一点即见。开源免费，数据仅存本地。" />
     <meta property="og:title" data-i18n="ogTitle" content="KimiCodeBar for Windows — 系统托盘上的 Kimi Code 用量监控" />
     <meta property="og:description" data-i18n="ogDesc" content="Windows 系统托盘上的 Kimi Code 用量监控工具，配额一目了然。" />
-    <meta property="og:image" content="screenshots/panel.png" />
+    <meta property="og:image" content="screenshots/tray-detail.png" />
     <meta property="og:type" content="website" />
     <link rel="icon" href="assets/icon.png" type="image/png" />
     <script defer src="https://cdn.jsdelivr.net/npm/lucide@1.46.0/dist/umd/lucide.min.js" integrity="sha384-1avDoIZZ5mKtAlvTbQ2jge+TZA4z+qwhMFHdCpATww/SLVM8wKs7sROOEKMOizyV" crossorigin="anonymous"></script>
@@ -1186,7 +1186,7 @@
                   KimiCodeBar
                 </div>
                 <div class="hero-panel">
-                  <img src="screenshots/panel.png" alt="KimiCodeBar 用量面板" />
+                  <img src="screenshots/tray-detail.png" alt="KimiCodeBar 用量面板" />
                 </div>
               </div>
             </div>
@@ -1283,7 +1283,12 @@
             <div class="card reveal">
               <div class="icon"><i data-lucide="trending-up"></i></div>
               <h3 data-i18n="f5T">用量趋势</h3>
-              <p data-i18n="f5D">近 24 小时双线折线图（7 天 / 5 小时），本地记录 7 天历史，纯事实不预测</p>
+              <p data-i18n="f5D">近 24 小时的 7 天与 5 小时用量曲线使用本地时间。悬停或按方向键查看采样读数。</p>
+            </div>
+            <div class="card reveal">
+              <div class="icon"><i data-lucide="layout-grid"></i></div>
+              <h3 data-i18n="f20T">桌面悬浮组件</h3>
+              <p data-i18n="f20D">选择 Orbit 单轨或紧凑横条。横条同时显示 5 小时与 7 天剩余额度。拖到屏幕左、右或顶部可收起，悬停展开。</p>
             </div>
             <div class="card reveal">
               <div class="icon"><i data-lucide="wallet"></i></div>
@@ -1333,7 +1338,7 @@
             <div class="card reveal">
               <div class="icon"><i data-lucide="moon"></i></div>
               <h3 data-i18n="f15T">明暗主题</h3>
-              <p data-i18n="f15D">跟随系统或手动切换；面板背景预设渐变（夜空/极光/紫藤/暖阳）或自定义图片</p>
+              <p data-i18n="f15D">主题跟随系统，也可手动切换。托盘面板支持预设渐变、磨砂玻璃或自定义图片。</p>
             </div>
             <div class="card reveal">
               <div class="icon"><i data-lucide="users"></i></div>
@@ -1343,7 +1348,7 @@
             <div class="card reveal">
               <div class="icon"><i data-lucide="coins"></i></div>
               <h3 data-i18n="f18T">DeepSeek 余额</h3>
-              <p data-i18n="f18D">DeepSeek 开放平台账号可作为新账号类型加入：填 API Key，面板独立一页显示总余额 / 赠金 / 充值分项 / 币种 / 状态，低余额同样触发红色告警</p>
+              <p data-i18n="f18D">使用 DeepSeek API Key 添加账号。余额和告警线统一使用人民币。有效人民币余额低于告警线时触发金额告警。</p>
             </div>
             <div class="card reveal">
               <div class="icon"><i data-lucide="gauge"></i></div>
@@ -1358,7 +1363,7 @@
             <div class="card reveal">
               <div class="icon"><i data-lucide="shield-check"></i></div>
               <h3 data-i18n="f16T">隐私保护</h3>
-              <p data-i18n="f16D">凭证仅存本机，网络请求只发往 Kimi 官方接口与 GitHub（更新检查）</p>
+              <p data-i18n="f16D">凭证仅存本机。用量请求发往已配置账号所属的官方接口，更新检查使用 GitHub。</p>
             </div>
           </div>
         </div>
@@ -1370,23 +1375,23 @@
           <div class="sec-head reveal">
             <span class="sec-tag" data-i18n="shotsTag">Screenshots</span>
             <h2 data-i18n="shotsTitle">界面预览</h2>
-            <p data-i18n="shotsDesc">用量面板与设置页实拍（浅色主题）；深色主题与英文界面可在设置中切换。</p>
+            <p data-i18n="shotsDesc">查看用量详情、账号总览和悬浮组件设置。</p>
           </div>
           <div class="shots">
             <figure class="shot reveal">
-              <img src="screenshots/panel.png" alt="用量面板" loading="lazy" />
-              <figcaption data-i18n="shot1C">用量面板：双窗口配额 · 本机消耗 · 趋势图</figcaption>
+              <img src="screenshots/tray-detail.png" alt="用量面板" loading="lazy" />
+              <figcaption data-i18n="shot1C">用量详情与趋势</figcaption>
             </figure>
             <figure class="shot reveal">
-              <img src="screenshots/settings1.png" alt="设置页（登录与通用设置）" loading="lazy" />
-              <figcaption data-i18n="shot2C">设置页：登录与通用设置</figcaption>
+              <img src="screenshots/tray-overview.png" alt="多账号额度总览" loading="lazy" />
+              <figcaption data-i18n="shot2C">账号总览</figcaption>
             </figure>
             <figure class="shot reveal">
-              <img src="screenshots/settings2.png" alt="设置页（诊断与日志）" loading="lazy" />
-              <figcaption data-i18n="shot3C">设置页：诊断与日志</figcaption>
+              <img src="screenshots/widget-settings.png" alt="桌面悬浮组件设置" loading="lazy" />
+              <figcaption data-i18n="shot3C">悬浮组件设置</figcaption>
             </figure>
           </div>
-          <p class="shots-note" data-i18n="shotsNote">截图为浅色主题；深色主题与英文界面可在设置中切换。</p>
+          <p class="shots-note" data-i18n="shotsNote">截图使用演示数据，采用浅色主题。</p>
         </div>
       </section>
 
@@ -1630,7 +1635,7 @@
             f4T: '本地消耗统计',
             f4D: '扫描本地 wire.jsonl 会话日志，按天统计 token 消耗（今日/昨日 + 近 7 天柱状图 + 今日分模型占比 + 近 10 分钟输出速率 + 缓存命中率），不依赖 API；多账号各自独立统计，并接入 Claude Code / Codex / OpenCode / ZCode 本地日志（按 API key 归属到已登记账号）；同一账号的多把 key 可登记「额外 Key」汇总归属，key 只在内存比对、不落盘不联网；并自动发现本机 WSL 发行版内的 Kimi Code home（读注册表发行版名，按同规则凭证归属，无需设置）；GLM 账号同口径（自定义 provider 与 ZCode 的 key 匹配归属，升级自动重扫归位历史）',
             f5T: '用量趋势',
-            f5D: '近 24 小时双线折线图（7 天 / 5 小时），本地记录 7 天历史，纯事实不预测',
+            f5D: '近 24 小时的 7 天与 5 小时用量曲线使用本地时间。悬停或按方向键查看采样读数。',
             f6T: '会员与钱包',
             f6D: '会员档位（Andante / Moderato / Allegretto / Allegro）与加油包（Booster）余额、月度用量',
             f7T: '双模式登录',
@@ -1650,24 +1655,26 @@
             f14T: '中英双语',
             f14D: '界面、通知、托盘提示全覆盖（跟随系统 / 中文 / English）',
             f15T: '明暗主题',
-            f15D: '跟随系统或手动切换；面板背景预设渐变（夜空/极光/紫藤/暖阳）或自定义图片',
+            f15D: '主题跟随系统，也可手动切换。托盘面板支持预设渐变、磨砂玻璃或自定义图片。',
             f16T: '隐私保护',
-            f16D: '凭证仅存本机，网络请求只发往 Kimi 官方接口、DeepSeek 官方接口（配置了 DeepSeek 账号时）、GLM 官方接口（配置了 GLM 账号时）与 GitHub（更新检查）',
+            f16D: '凭证仅存本机。用量请求发往已配置账号所属的官方接口，更新检查使用 GitHub。',
             f17T: '多账号',
             f17D: '最多 10 个账号，面板左右翻页（像手机桌面）一页一个账号；滚轮 / 拖拽 / 点圆点翻页，设置页集中管理（改名 / 排序 / 删除）',
             f18T: 'DeepSeek 余额',
-            f18D: 'DeepSeek 开放平台账号可作为新账号类型加入：填 API Key，面板独立一页显示总余额 / 赠金 / 充值分项 / 币种 / 状态，低余额同样触发红色告警',
+            f18D: '使用 DeepSeek API Key 添加账号。余额和告警线统一使用人民币。有效人民币余额低于告警线时触发金额告警。',
             f19T: 'GLM Coding Plan 额度',
             f19D: '智谱 GLM Coding Plan 账号可作为新账号类型加入：填 API Key，面板独立一页显示 5 小时 / 每周额度（积分制套餐直接显示积分余量）、套餐档位与重置倒计时，低额度同样触发红色告警',
+            f20T: '桌面悬浮组件',
+            f20D: '选择 Orbit 单轨或紧凑横条。横条同时显示 5 小时与 7 天剩余额度。拖到屏幕左、右或顶部可收起，悬停展开。',
             f21T: '多账号总览',
             f21D: '面板第一页「总览」一屏看全所有账号：Kimi / GLM 各显示 5 小时 / 7 天迷你进度条（已用、剩余、重置倒计时），DeepSeek 显示总余额，低额度整行标红；点任意一行直达该账号详情页，极简模式自动精简为一行关键数字',
             shotsTag: 'Screenshots',
             shotsTitle: '界面预览',
-            shotsDesc: '用量面板与设置页实拍（浅色主题）；深色主题与英文界面可在设置中切换。',
-            shot1C: '用量面板：双窗口配额 · 本机消耗 · 趋势图',
-            shot2C: '设置页：登录与通用设置',
-            shot3C: '设置页：诊断与日志',
-            shotsNote: '截图为浅色主题；深色主题与英文界面可在设置中切换。',
+            shotsDesc: '查看用量详情、账号总览和悬浮组件设置。',
+            shot1C: '用量详情与趋势',
+            shot2C: '账号总览',
+            shot3C: '悬浮组件设置',
+            shotsNote: '截图使用演示数据，采用浅色主题。',
             installTag: 'Install',
             installTitle: '四种方式，一分钟装好',
             installDesc: '系统要求：Windows 10 1809+ / Windows 11；依赖 WebView2 运行时（Windows 11 已预装，缺失时安装包会引导安装）。',
@@ -1747,7 +1754,7 @@
             f4T: 'Local Token Stats',
             f4D: 'Scans local wire.jsonl session logs for per-day token consumption — today/yesterday, 7-day bar chart, per-model breakdown, 10-minute output rate, plus daily cache-hit-rate. No API needed; tracked per account, plus Claude Code / Codex / OpenCode / ZCode local logs (attributed to registered accounts by API key); multiple keys of one account can be registered as "extra keys" to aggregate usage — matched in memory only, never persisted or sent anywhere; also auto-discovers Kimi Code homes inside local WSL distros (reads distro names from the registry, same credential attribution, no setup needed); GLM accounts get the same treatment (keys from custom providers and ZCode matched to the registered GLM key, one-time rescan on upgrade backfills history)',
             f5T: 'Usage Trends',
-            f5D: '24-hour dual-line history (7-day / 5-hour) recorded locally — facts only, no prediction',
+            f5D: 'See the last 24 hours of 7-day and 5-hour quota usage in local time. Hover or use the arrow keys to inspect samples.',
             f6T: 'Membership & Wallet',
             f6D: 'Membership tier (Andante / Moderato / Allegretto / Allegro) plus Booster wallet balance and monthly usage',
             f7T: 'Two Sign-in Methods',
@@ -1767,24 +1774,26 @@
             f14T: 'Bilingual UI',
             f14D: 'UI, notifications and tray tooltips fully covered (follow system / 中文 / English)',
             f15T: 'Light & Dark Themes',
-            f15D: 'Follows the system or switches manually; panel background presets (Night / Aurora / Violet / Ember) or a custom image',
+            f15D: 'Follow the system theme or switch manually. Choose a preset gradient, frosted glass, or a custom image for the tray panel.',
             f16T: 'Privacy First',
             f16D: 'Credentials stay on your machine; network requests go only to Kimi official endpoints, DeepSeek official endpoints (when a DeepSeek account is configured), GLM official endpoints (when a GLM account is configured) and GitHub (update checks)',
             f17T: 'Multi-Account',
             f17D: 'Up to 10 accounts, one per panel page with a phone-style horizontal pager (wheel / drag / dots); manage them in Settings (rename / reorder / delete)',
             f18T: 'DeepSeek Balance',
-            f18D: 'DeepSeek platform accounts join as a new account type: paste an API key to get a dedicated panel page with total balance, granted / topped-up breakdown, currency and status — low balance triggers the same red alert',
+            f18D: 'Add an account with a DeepSeek API key. Balances and alert thresholds use CNY. A valid CNY balance below the threshold triggers an amount alert.',
             f19T: 'GLM Coding Plan Quota',
             f19D: 'Zhipu GLM Coding Plan accounts join as a new account type: paste an API key to get a dedicated panel page with 5-hour / weekly quota windows (credit-based plans show real credit balances), plan tier and reset countdown — low remaining triggers the same red alert',
+            f20T: 'Floating Widget',
+            f20D: 'Choose the single-rail Orbit or a compact bar. The bar shows both 5-hour and 7-day remaining quotas. Drag it to the left, right, or top screen edge to collapse it, then hover to expand.',
             f21T: 'Multi-Account Overview',
             f21D: 'The panel opens on an Overview page that shows every account at a glance: Kimi / GLM get 5-hour / 7-day mini progress bars (used, remaining, reset countdown), DeepSeek shows its total balance, low-quota rows are highlighted in red; click any row to jump to that account page, and minimal mode collapses it to one line of key numbers per account',
             shotsTag: 'Screenshots',
             shotsTitle: 'Screenshots',
-            shotsDesc: 'Light theme shown; dark theme and English UI are available in Settings.',
-            shot1C: 'Usage panel: dual windows · local stats · trends',
-            shot2C: 'Settings: sign-in & general',
-            shot3C: 'Settings: diagnostics & logs',
-            shotsNote: 'Screenshots show the light theme; dark theme and English UI are available in Settings.',
+            shotsDesc: 'Usage details, account overview, and floating widget settings.',
+            shot1C: 'Quota details and trends',
+            shot2C: 'Account overview',
+            shot3C: 'Floating widget settings',
+            shotsNote: 'Screenshots use demo data and show the light theme.',
             installTag: 'Install',
             installTitle: 'Four ways, installed in a minute',
             installDesc: 'Requirements: Windows 10 1809+ / Windows 11; WebView2 Runtime (preinstalled on Windows 11, the installer will prompt if missing).',

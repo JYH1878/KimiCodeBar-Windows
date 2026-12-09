@@ -20,6 +20,9 @@ PROGRESS.md
 BLOCKED.md
 更新迭代计划书.md
 
+# 本地设计稿、原型与验收证据
+/docs/design/
+
 # 本地临时脚本（不进仓库）
 .tmp_*
 .mimosa/
