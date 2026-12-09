@@ -62,10 +62,12 @@ export interface Account {
 export interface DeepSeekBalance {
   /** 账户是否可用（false 面板显示不可用横幅并计为低额） */
   is_available: boolean;
+  availability_reported?: boolean;
   /** 币种（如 "CNY" / "USD"） */
   currency: string;
   /** 总余额（元） */
   total_balance: number;
+  total_balance_reported?: boolean;
   /** 其中赠金余额（元） */
   granted_balance: number;
   /** 其中充值余额（元） */
@@ -118,14 +120,12 @@ export interface AppSettings {
   low_warn_enabled: boolean;
   /** 告警阈值百分比（默认 20） */
   warn_threshold_pct: number;
-  /** DeepSeek 低余额告警阈值（元，默认 5） */
+  /** DeepSeek 低余额告警线（人民币元，默认 5） */
   deepseek_warn_threshold: number;
   /** 开机自启（默认 false，保存时同步注册表） */
   autostart: boolean;
   /** 极简模式（默认 false）：开后面板只显示 7 天 / 5 小时额度条，窗口压矮 */
   minimal_mode: boolean;
-  /** Kimi Code 状态栏额度显示（默认 false）：保存时后端写入 ~/.kimi-code/tui.toml 的 [status_line].command */
-  statusline_enabled: boolean;
   /** 全局热键（如 "Ctrl+Shift+K"），null/空串 = 禁用；保存时后端重新注册 */
   hotkey?: string | null;
   /** 界面语言："system"（跟随系统）/ "zh" / "en"，默认 system */
@@ -141,6 +141,7 @@ export interface AppSettings {
   extra_scan_dirs: string[];
   /** 桌面悬浮球开关（issue #58，默认 false）：双环球常驻桌面，关即销毁窗口 */
   widget_enabled: boolean;
+  widget_mode: "ball" | "bar";
   /** 悬浮球「全屏应用时自动隐藏」（默认 true）：判定为真全屏（几何铺满 ∪ QUNS 3/4，
    *  裸 QUNS=2 不算）时藏球、退出恢复；false = 球常驻不隐藏 */
   widget_auto_hide: boolean;
@@ -155,30 +156,32 @@ export interface AppSettings {
   widget_x?: number | null;
   /** 悬浮球窗口位置 y（逻辑像素）。后端专用字段，落盘规则同 widget_x */
   widget_y?: number | null;
-  /** 悬浮球贴边状态：null = 自由悬浮、"left"/"right" = 贴边细条。后端专用字段，同 widget_x */
+  /** 悬浮球贴边状态：null = 自由悬浮、"left"/"right"/"top" = 贴边细条。后端专用字段，同 widget_x */
   widget_dock_edge?: string | null;
 }
 
-/** 悬浮球展示数据（get_widget_state 返回 + widget-updated 事件 payload）。
- *  pct 均为剩余 0–100 语义；null = 该窗口无数据（has_data=false 时其余字段全空） */
+export type WidgetMetric = "five_hour" | "weekly";
+export type WidgetFreshness = "live" | "loading" | "empty" | "cached" | "offline";
+export type WidgetBalanceStatus = "normal" | "warning" | "critical" | "unavailable";
+
+/** Atomic widget snapshot. Percentages are remaining, timestamps are Unix seconds. */
 export interface WidgetState {
-  /** 是否有可展示的账号数据（false 时前端渲染灰球 "--"） */
   has_data: boolean;
-  /** 展示账号的名称（无数据为空串） */
   account_name: string;
-  /** 5 小时窗口剩余百分比（内环） */
+  account_kind: "quota" | "balance";
+  multiple_accounts: boolean;
+  freshness: WidgetFreshness;
+  updated_at: number | null;
   five_hour_pct: number | null;
-  /** 7 天窗口剩余百分比（外环） */
+  five_hour_reset_at: number | null;
   weekly_pct: number | null;
-  /** 中心数字（按 widget_center_metric 口径解析） */
+  weekly_reset_at: number | null;
+  center_metric: WidgetMetric | null;
   center_pct: number | null;
-  /** 余额类账号（DeepSeek）的余额金额；配额类账号为 null */
+  warn_threshold_pct: number;
   balance: number | null;
-  /** 余额币种（"CNY"/"USD" 等）；配额类账号为 null */
   balance_currency: string | null;
-  /** 余额健康度 = 余额 / DeepSeek 告警线 × 100（100 = 正好在告警线，越大越充裕）；
-   *  环填充取其一半（200 = 满环），颜色带 200/100 */
-  balance_pct: number | null;
+  balance_status: WidgetBalanceStatus | null;
 }
 
 /** 凭证配置状态：get_credential_status(account_id) 的返回 */

@@ -31,21 +31,25 @@ interface UsageCardProps {
   detail: QuotaDetail;
 }
 
-/** 单个时间窗口的用量卡：大字号已用百分比 + 进度条 + 剩余量 + 重置倒计时 */
+/** 单个时间窗口的用量卡：剩余百分比为主读数，已用百分比与条形共用同一整数口径。 */
 export function UsageCard({ title, detail }: UsageCardProps) {
   const { t } = useTranslation();
   // 告警判定不受显示语义影响：剩余低于 20% 整体标红
   const low = detail.percent_remaining < 20;
   const pctRemaining = Math.min(100, Math.max(0, detail.percent_remaining));
-  const pctUsed = 100 - pctRemaining;
+  const roundedRemaining = Math.round(pctRemaining);
+  const roundedUsed = 100 - roundedRemaining;
   return (
     <div className={`pcard usage-card${low ? " low" : ""}`}>
       <div className="usage-head">
         <span className="usage-title">{title}</span>
-        <span className="usage-pct">{Math.round(pctUsed)}%</span>
+        <span className="usage-pct">
+          {roundedRemaining}%<span className="usage-pct-label">{t("widget.remaining")}</span>
+        </span>
       </div>
-      <div className="progress">
-        <div className="progress-fill" style={{ width: `${pctUsed}%` }} />
+      <div className="usage-used">{t("overview.usedPct", { pct: roundedUsed })}</div>
+      <div className="progress" aria-label={t("overview.usedPct", { pct: roundedUsed })}>
+        <div className="progress-fill" style={{ width: `${roundedUsed}%` }} />
       </div>
       <div className="usage-foot">
         <span>{t("usage.remaining", { remaining: detail.remaining, limit: detail.limit })}</span>

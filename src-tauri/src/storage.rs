@@ -29,6 +29,16 @@ pub const MIN_WIDGET_OPACITY: f64 = 0.3;
 /// 悬浮球不透明度上限（widget_opacity 钳制上界）
 pub const MAX_WIDGET_OPACITY: f64 = 1.0;
 
+/// Desktop widget appearance; missing or unknown modes retain the original ball.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WidgetMode {
+    Bar,
+    #[default]
+    #[serde(other)]
+    Ball,
+}
+
 /// 单个账号（settings.json 的 accounts 数组元素，snake_case）。
 /// 凭证本体不落盘到这里：API Key / 网页 token 在 Windows 凭据管理器（槽位名带账号 id，
 /// 见 creds.rs），OAuth 在每账号一个 DPAPI 文件 credentials-<id>.json（见 kimi::oauth）。
@@ -122,10 +132,6 @@ pub struct Settings {
     /// 开机自启动，默认关
     #[serde(default)]
     pub autostart: bool,
-    /// Kimi Code 状态栏额度显示：开时保存设置会把 `[status_line].command`
-    /// 写入全部 CLI home 的 tui.toml（`<exe> --statusline`），关时摘除，默认关
-    #[serde(default)]
-    pub statusline_enabled: bool,
     /// 极简模式：开后面板只显示 7 天 / 5 小时额度条（窗口压矮），默认关
     #[serde(default)]
     pub minimal_mode: bool,
@@ -141,7 +147,7 @@ pub struct Settings {
     /// 面板背景图片文件名（如 "background.png"，存于配置目录），None 表示无自定义背景
     #[serde(default)]
     pub background_image: Option<String>,
-    /// 预设背景 id（night / aurora / violet / ember），None 表示未选预设。
+    /// 预设背景 id（见 background::PRESETS），None 表示未选预设。
     /// 生效规则：preset 优先于 image；两者皆 None 为无背景（background.rs 注释有完整互斥说明）
     #[serde(default)]
     pub background_preset: Option<String>,
@@ -155,6 +161,11 @@ pub struct Settings {
     /// 关即销毁窗口；默认关
     #[serde(default, skip_serializing_if = "is_false")]
     pub widget_enabled: bool,
+    #[serde(default)]
+    pub widget_mode: WidgetMode,
+    /// Distinguishes overlapping logical work areas of monitors with different DPI.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub widget_monitor: Option<String>,
     /// 悬浮球「全屏应用时自动隐藏」开关，默认开：开时全屏守卫命中藏球、退出恢复；
     /// 关时球常驻（守卫判定恒不隐藏，正被守卫藏着的球在下一周期恢复）。
     /// 判定口径见 fullscreen::widget_hide_decision（裸 QUNS=2 不藏）
@@ -178,7 +189,7 @@ pub struct Settings {
     /// 悬浮球窗口位置 y（逻辑像素）；None = 默认位。落盘规则同 widget_x
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub widget_y: Option<f64>,
-    /// 悬浮球贴边状态：None = 自由悬浮、"left"/"right" = 贴左右竖边收缩成细条。
+    /// 悬浮球贴边状态：None = 自由悬浮、"left"/"right"/"top" = 贴边收缩成细条。
     /// 只由拖拽结束命令落盘（同 widget_x 防伪造）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub widget_dock_edge: Option<String>,
@@ -225,7 +236,6 @@ impl Default for Settings {
             warn_threshold_pct: DEFAULT_WARN_THRESHOLD_PCT,
             deepseek_warn_threshold: DEFAULT_DEEPSEEK_WARN_THRESHOLD,
             autostart: false,
-            statusline_enabled: false,
             minimal_mode: false,
             hotkey: None,
             language: None,
@@ -234,6 +244,8 @@ impl Default for Settings {
             background_preset: None,
             extra_scan_dirs: Vec::new(),
             widget_enabled: false,
+            widget_mode: WidgetMode::Ball,
+            widget_monitor: None,
             widget_auto_hide: true,
             widget_opacity: 1.0,
             widget_center_metric: None,
@@ -493,8 +505,6 @@ mod tests {
             warn_threshold_pct: 33.5,
             deepseek_warn_threshold: 12.5,
             autostart: true,
-            // 顺手覆盖状态栏开关的落盘/读回（true 值往返一致）
-            statusline_enabled: true,
             // 顺手覆盖极简模式的落盘/读回（true 值往返一致）
             minimal_mode: true,
             hotkey: Some("Ctrl+Shift+K".to_string()),
@@ -509,6 +519,8 @@ mod tests {
             widget_enabled: true,
             widget_auto_hide: false,
             widget_opacity: 0.65,
+            widget_mode: super::WidgetMode::Bar,
+            widget_monitor: Some("display-2".into()),
             widget_center_metric: Some("weekly".to_string()),
             widget_account_id: Some("acc-1".to_string()),
             widget_x: Some(120.5),
@@ -568,22 +580,28 @@ mod tests {
     }
 
     #[test]
-    fn settings_statusline_enabled_defaults_to_false() {
-        // 状态栏开关默认关（写 tui.toml 是显式行为，绝不能默认开启）
-        assert!(!Settings::default().statusline_enabled);
-    }
-
-    #[test]
-    fn settings_legacy_json_without_statusline_enabled_loads() {
+    fn settings_legacy_statusline_field_is_ignored_and_not_written() {
         let _guard = ENV_LOCK.lock().unwrap();
         let dir = use_temp_config_dir();
         std::fs::create_dir_all(&dir).unwrap();
-        // 旧版设置文件无 statusline_enabled 字段：#[serde(default)] 读回 false，其余字段不受影响
-        std::fs::write(dir.join("settings.json"), r#"{"refresh_interval_min":10}"#).unwrap();
+        std::fs::write(
+            dir.join("settings.json"),
+            r#"{"refresh_interval_min":10,"statusline_enabled":true,"minimal_mode":true}"#,
+        )
+        .unwrap();
 
         let settings = load_settings().unwrap();
         assert_eq!(settings.refresh_interval_min, 10);
-        assert!(!settings.statusline_enabled);
+        assert!(settings.minimal_mode);
+        save_settings(&settings).unwrap();
+
+        let raw: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("settings.json")).unwrap())
+                .unwrap();
+        assert!(raw.get("statusline_enabled").is_none());
+        assert_eq!(raw["refresh_interval_min"], 10);
+        assert_eq!(raw["minimal_mode"], true);
+        assert_eq!(load_settings().unwrap(), settings);
 
         cleanup(&dir);
     }
@@ -621,8 +639,6 @@ mod tests {
         assert!(settings.low_warn_enabled);
         assert_eq!(settings.warn_threshold_pct, DEFAULT_WARN_THRESHOLD_PCT);
         assert!(!settings.autostart);
-        // 旧版设置文件无 statusline_enabled 字段：读回默认 false（不写 tui.toml）
-        assert!(!settings.statusline_enabled);
         // 旧版设置文件无 hotkey 字段：#[serde(default)] 读回 None
         assert!(settings.hotkey.is_none());
         // 旧版设置文件无 language 字段：读回 None（等同 "system" 跟随系统）
@@ -686,6 +702,8 @@ mod tests {
         let settings = load_settings().unwrap();
         assert_eq!(settings.refresh_interval_min, 10);
         assert!(!settings.widget_enabled);
+        assert_eq!(settings.widget_mode, super::WidgetMode::Ball);
+        assert!(settings.widget_monitor.is_none());
         // 全屏自动隐藏缺字段按默认 true 读回（历史行为延续）
         assert!(settings.widget_auto_hide);
         assert_eq!(settings.widget_opacity, 1.0);
@@ -1138,8 +1156,10 @@ mod tests {
         // 带余额写入 → 读回一致（金额 f64，snake_case 落盘）
         let balance = crate::deepseek::models::DeepSeekBalance {
             is_available: true,
+            availability_reported: Some(true),
             currency: "CNY".to_string(),
             total_balance: 12.34,
+            total_balance_reported: Some(true),
             granted_balance: 2.0,
             topped_up_balance: 10.34,
         };

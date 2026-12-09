@@ -54,12 +54,10 @@ pub struct AppSettings {
     pub low_warn_enabled: bool,
     /// 告警阈值（剩余百分比，1–99）
     pub warn_threshold_pct: f64,
-    /// DeepSeek 低余额告警阈值（元，0–100000，默认 5）
+    /// DeepSeek 低余额告警线（人民币元，0–100000，默认 5）
     pub deepseek_warn_threshold: f64,
     /// 开机自启（保存时同步注册表）
     pub autostart: bool,
-    /// Kimi Code 状态栏额度显示（保存时同步全部 CLI home 的 tui.toml）
-    pub statusline_enabled: bool,
     /// 极简模式：开后面板只显示 7 天 / 5 小时额度条（窗口压矮），默认关
     pub minimal_mode: bool,
     /// 全局热键（如 "Ctrl+Shift+K"），None/空串表示禁用；保存时重新注册
@@ -84,6 +82,8 @@ pub struct AppSettings {
     /// 桌面悬浮球开关（issue #58），默认关
     #[serde(default)]
     pub widget_enabled: bool,
+    #[serde(default)]
+    pub widget_mode: storage::WidgetMode,
     /// 悬浮球「全屏应用时自动隐藏」，默认开；判定口径见 fullscreen::widget_hide_decision
     /// （裸 QUNS=2 不藏）。关时球常驻，被守卫藏着的球在下一周期恢复
     #[serde(default = "default_widget_auto_hide")]
@@ -128,7 +128,6 @@ impl From<storage::Settings> for AppSettings {
             warn_threshold_pct: s.warn_threshold_pct,
             deepseek_warn_threshold: s.deepseek_warn_threshold,
             autostart: s.autostart,
-            statusline_enabled: s.statusline_enabled,
             minimal_mode: s.minimal_mode,
             hotkey: s.hotkey,
             language: s.language,
@@ -137,6 +136,7 @@ impl From<storage::Settings> for AppSettings {
             background_preset: s.background_preset,
             extra_scan_dirs: s.extra_scan_dirs,
             widget_enabled: s.widget_enabled,
+            widget_mode: s.widget_mode,
             widget_auto_hide: s.widget_auto_hide,
             widget_opacity: s.widget_opacity,
             widget_center_metric: s.widget_center_metric,
@@ -160,7 +160,6 @@ impl From<AppSettings> for storage::Settings {
             warn_threshold_pct: s.warn_threshold_pct,
             deepseek_warn_threshold: s.deepseek_warn_threshold,
             autostart: s.autostart,
-            statusline_enabled: s.statusline_enabled,
             minimal_mode: s.minimal_mode,
             hotkey: s.hotkey,
             language: s.language,
@@ -169,6 +168,8 @@ impl From<AppSettings> for storage::Settings {
             background_preset: s.background_preset,
             extra_scan_dirs: s.extra_scan_dirs,
             widget_enabled: s.widget_enabled,
+            widget_mode: s.widget_mode,
+            widget_monitor: None,
             widget_auto_hide: s.widget_auto_hide,
             widget_opacity: s.widget_opacity,
             widget_center_metric: s.widget_center_metric,
@@ -288,6 +289,9 @@ pub struct AccountPanel {
     pub fetched_at: Option<i64>,
     /// 最近一次错误信息（与缓存并存，用于非阻断横幅）
     pub error: Option<String>,
+    /// In-process provenance for the widget. The panel's IPC shape stays the same.
+    #[serde(skip)]
+    pub(crate) quota_fetch: QuotaFetchStatus,
     /// 任一窗口剩余低于阈值，UI 标红（最近刷新失败/凭证无效时恒为 false，GOAL 拍板）
     pub low_warning: bool,
     /// 月度总量（已配置网页 token 且有数据时展示；可能为 None）
@@ -333,6 +337,7 @@ struct Inner {
 struct AccountRuntime {
     /// 最近一次错误信息（配额刷新失败；成功为 None）
     error: Option<String>,
+    quota_fetch: QuotaFetchStatus,
     /// 最近一次成功刷新（配额, epoch 秒）
     last_quota: Option<(KimiQuota, i64)>,
     /// 最近一次成功的 usages 原始响应（超 20KB 截断）与时间戳；诊断导出用
@@ -350,6 +355,15 @@ struct AccountRuntime {
     monthly_epoch: u64,
     /// 最近一次成功的 DeepSeek 余额（仅 provider=deepseek 的账号）
     last_balance: Option<(DeepSeekBalance, i64)>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum QuotaFetchStatus {
+    #[default]
+    Unfetched,
+    Live,
+    Failed,
+    Unreachable,
 }
 
 #[derive(Default)]
@@ -498,6 +512,13 @@ pub async fn do_refresh(app: &AppHandle) -> PanelState {
         let mut inner = state.inner.lock().unwrap();
         inner.loading = true;
     }
+    if !total_silence()
+        && app
+            .get_webview_window(crate::widget::WIDGET_LABEL)
+            .is_some()
+    {
+        crate::widget::emit_widget_state(app, &state.snapshot());
+    }
 
     // 逐账号拉取（配额 + 月度 + 会员等级）：任何环节挂起都不能把 loading 永久置位
     let mut outcomes: Vec<AccountOutcomes> = Vec::new();
@@ -562,6 +583,7 @@ pub async fn do_refresh(app: &AppHandle) -> PanelState {
                 membership_level,
             } = result;
             let runtime = inner.accounts.entry(account_id.clone()).or_default();
+            runtime.quota_fetch = outcome.status();
             let quota_success = matches!(outcome, FetchOutcome::Success(..));
             let balance_success = matches!(outcome, FetchOutcome::DeepSeekSuccess(..));
             match outcome {
@@ -588,7 +610,9 @@ pub async fn do_refresh(app: &AppHandle) -> PanelState {
                     runtime.last_balance = Some((balance, fetched_at));
                 }
                 // 失败：保留旧缓存数据，仅记错误（错误类型与文案已在 fetch_with_credential 记 warn）
-                FetchOutcome::Failed(message) => runtime.error = Some(message),
+                FetchOutcome::Failed(message) | FetchOutcome::Unreachable(message) => {
+                    runtime.error = Some(message);
+                }
             }
 
             // 会员等级回填：usages 已不下发，以网页端 GetSubscription 结果为准
@@ -659,6 +683,9 @@ pub async fn do_refresh(app: &AppHandle) -> PanelState {
 
         assemble_panel_state(&inner)
     };
+    if !total_silence() {
+        crate::widget::emit_widget_state(app, &panel);
+    }
 
     // 本地扫描在 quota-updated 广播前 await 完成：fire-and-forget 时前端收到广播
     // 立刻补拉会撞 180s 节流拿到上一轮缓存（自动刷新慢一整拍）。
@@ -690,8 +717,6 @@ pub async fn do_refresh(app: &AppHandle) -> PanelState {
 
         // 通知前端状态已变化
         let _ = app.emit("quota-updated", &panel);
-        // 悬浮球若开着，同步一份展示数据（KCB_TOTAL_SILENCE 分支内：静默模式零额外动作）
-        crate::widget::emit_widget_state(app, &panel);
     }
 
     panel
@@ -985,6 +1010,7 @@ fn merge_settings_with_disk(settings: AppSettings) -> storage::Settings {
         background_image: current.background_image,
         background_preset: current.background_preset,
         widget_x: current.widget_x,
+        widget_monitor: current.widget_monitor,
         widget_y: current.widget_y,
         widget_dock_edge: current.widget_dock_edge,
         ..settings.into()
@@ -1048,27 +1074,6 @@ pub fn save_settings(app: AppHandle, settings: AppSettings) -> Result<(), String
         }
         Ok(_) => {}
         Err(e) => tracing::warn!("读取开机自启状态失败: {e}"),
-    }
-
-    // 同步 Kimi Code 状态栏命令到全部 CLI home（目标 = local_usage::cli_homes 枚举，
-    // 含 ~/.kimi-code-* 横线后缀 home）：开 → 逐个安装，关 → 逐个摘除；
-    // 单 home 失败（含用户自定义 command 冲突）只记日志不阻断保存，与 autostart 同款
-    let home_root = std::env::var_os("USERPROFILE")
-        .or_else(|| std::env::var_os("HOME"))
-        .map(std::path::PathBuf::from);
-    let homes = home_root
-        .as_deref()
-        .map(kimicodebar::local_usage::cli_homes)
-        .unwrap_or_default();
-    for home in &homes {
-        let result = if settings.statusline_enabled {
-            kimicodebar::statusline::install(home)
-        } else {
-            kimicodebar::statusline::uninstall(home)
-        };
-        if let Err(e) = result {
-            tracing::warn!("同步状态栏配置失败（{}）: {e}", home.display());
-        }
     }
 
     // 保存成功后重注册全局热键（先全量注销再按新值注册）；
@@ -1790,7 +1795,7 @@ async fn run_device_login(
     }
 }
 
-/// 单次单账号配额刷新的三种结局
+/// 单次单账号配额刷新的结局
 enum FetchOutcome {
     /// 未配置任何凭证
     NoCredential,
@@ -1800,6 +1805,19 @@ enum FetchOutcome {
     DeepSeekSuccess(Box<(DeepSeekBalance, i64)>),
     /// 拉取失败（面向用户的中文错误）
     Failed(String),
+    /// 请求传输失败（含凭证续期请求）；独立于 API 拒绝和本地凭证错误。
+    Unreachable(String),
+}
+
+impl FetchOutcome {
+    fn status(&self) -> QuotaFetchStatus {
+        match self {
+            Self::NoCredential => QuotaFetchStatus::Unfetched,
+            Self::Success(_) | Self::DeepSeekSuccess(_) => QuotaFetchStatus::Live,
+            Self::Failed(_) => QuotaFetchStatus::Failed,
+            Self::Unreachable(_) => QuotaFetchStatus::Unreachable,
+        }
+    }
 }
 
 /// 单账号月度刷新的四种结局（独立于配额刷新结果处理）
@@ -2043,7 +2061,11 @@ async fn fetch_with_credential(account: &Account) -> FetchOutcome {
         Ok(None) => return FetchOutcome::NoCredential,
         Err(e) => {
             tracing::warn!("配额刷新失败（账号 {}）: 读取凭证失败: {e}", account.id);
-            return FetchOutcome::Failed(e.to_string());
+            return if matches!(&e, creds::CredError::OAuth(oauth::OAuthError::Http(_))) {
+                FetchOutcome::Unreachable(e.to_string())
+            } else {
+                FetchOutcome::Failed(e.to_string())
+            };
         }
     };
     // DeepSeek 账号走余额接口（Kimi 逻辑零改动，下方原样）
@@ -2059,7 +2081,7 @@ async fn fetch_with_credential(account: &Account) -> FetchOutcome {
             }
             Err(QuotaError::Http(e)) => {
                 tracing::warn!("余额刷新失败（账号 {}）: 网络错误: {e}", account.id);
-                FetchOutcome::Failed("网络错误，展示缓存数据".to_string())
+                FetchOutcome::Unreachable("网络错误，展示缓存数据".to_string())
             }
             // Parse / Api（含 429 限流）：展示原始错误文本
             Err(other) => {
@@ -2086,7 +2108,7 @@ async fn fetch_with_credential(account: &Account) -> FetchOutcome {
             }
             Err(QuotaError::Http(e)) => {
                 tracing::warn!("GLM 额度刷新失败（账号 {}）: 网络错误: {e}", account.id);
-                FetchOutcome::Failed("网络错误，展示缓存数据".to_string())
+                FetchOutcome::Unreachable("网络错误，展示缓存数据".to_string())
             }
             // Parse / Api（含 429 限流）：展示原始错误文本
             Err(other) => {
@@ -2106,7 +2128,7 @@ async fn fetch_with_credential(account: &Account) -> FetchOutcome {
         }
         Err(QuotaError::Http(e)) => {
             tracing::warn!("配额刷新失败（账号 {}）: 网络错误: {e}", account.id);
-            FetchOutcome::Failed("网络错误，展示缓存数据".to_string())
+            FetchOutcome::Unreachable("网络错误，展示缓存数据".to_string())
         }
         // Parse / Api：展示原始错误文本
         Err(other) => {
@@ -2138,7 +2160,7 @@ fn assemble_panel_state(inner: &Inner) -> PanelState {
 /// 组装实现（设置与凭证查询入参化，纯函数便于单测）：
 /// 按 settings.accounts 顺序逐账号取运行时快照；低额判定要求该账号最近一次
 /// 刷新成功（error 为空）——拉取失败/凭证无效的账号不算低额（GOAL 拍板）。
-/// DeepSeek 账号改按余额判定（不可用或总余额低于阈值元）；GLM 账号走 Kimi 同款
+/// DeepSeek 账号改按明确不可用状态或有效人民币余额低于人民币告警线判定；GLM 账号走 Kimi 同款
 /// 配额判定（映射后的 KimiQuota 剩余百分比 < warn_threshold_pct），Kimi 判定逻辑不变。
 fn assemble_panel_state_with(
     inner: &Inner,
@@ -2190,6 +2212,7 @@ fn assemble_panel_state_with(
                 quota,
                 fetched_at,
                 error,
+                quota_fetch: runtime.map(|rt| rt.quota_fetch).unwrap_or_default(),
                 low_warning,
                 monthly,
                 monthly_error,
@@ -2230,7 +2253,7 @@ fn worst_window_pct(quota: &KimiQuota) -> Option<f64> {
 /// 托盘 tooltip 的附加行：最差账号（剩余百分比最低、且最近刷新成功）的摘要，
 /// 如 "\n7天剩余 87% · 5h剩余 36%"；多账号时前缀账号名（"\n账号 1 · 7天剩余 8%"）。
 /// DeepSeek 账号以总余额参与"最差"比较（余额不可用记 0，与百分比同向即越小越差，
-/// 仅是挑展示对象的启发式），摘要如 "\nDeepSeek 余额 ¥3.20"。
+/// 仅是挑展示对象的启发式），摘要如 "\nDeepSeek 人民币余额 ¥3.20"。
 /// 全部账号无可用数据时为 None
 pub(crate) fn worst_account_tooltip(panel: &PanelState, lang: i18n::Lang) -> Option<String> {
     let (account, summary) = panel
@@ -2240,11 +2263,12 @@ pub(crate) fn worst_account_tooltip(panel: &PanelState, lang: i18n::Lang) -> Opt
         .filter_map(|a| {
             if a.account.is_deepseek() {
                 let balance = a.deepseek_balance.as_ref()?;
-                let severity = if balance.is_available {
-                    balance.total_balance
-                } else {
-                    0.0
-                };
+                let severity =
+                    if balance.availability_reported == Some(true) && !balance.is_available {
+                        0.0
+                    } else {
+                        kimicodebar::deepseek::models::valid_cny_amount(balance).unwrap_or(f64::MAX)
+                    };
                 Some((a, severity, i18n::deepseek_summary(lang, balance)))
             } else {
                 let quota = a.quota.as_ref()?;
@@ -2357,26 +2381,6 @@ mod tests {
     }
 
     #[test]
-    fn app_settings_dto_roundtrip_covers_statusline_enabled() {
-        // storage → DTO：状态栏开关字段透出
-        let stored = storage::Settings {
-            statusline_enabled: true,
-            ..Default::default()
-        };
-        let dto = AppSettings::from(stored);
-        assert!(dto.statusline_enabled);
-
-        // DTO → storage：字段带回（账号列表按约定由调用方补，不在此断言）
-        let back = storage::Settings::from(dto);
-        assert!(back.statusline_enabled);
-
-        // 默认（关）双向一致
-        let dto = AppSettings::from(storage::Settings::default());
-        assert!(!dto.statusline_enabled);
-        assert!(!storage::Settings::from(dto).statusline_enabled);
-    }
-
-    #[test]
     fn app_settings_dto_roundtrip_covers_widget_auto_hide() {
         // storage → DTO：非默认值（false）透出
         let stored = storage::Settings {
@@ -2399,7 +2403,7 @@ mod tests {
         let dto: AppSettings = serde_json::from_str(
             r#"{"refresh_interval_min":5,"adaptive_refresh":true,"low_warn_enabled":true,
                 "warn_threshold_pct":20,"deepseek_warn_threshold":5,"autostart":false,
-                "statusline_enabled":false,"minimal_mode":false}"#,
+                "minimal_mode":false}"#,
         )
         .unwrap();
         assert!(dto.widget_auto_hide);
@@ -2427,8 +2431,10 @@ mod tests {
     fn deepseek_balance(is_available: bool, total: f64) -> DeepSeekBalance {
         DeepSeekBalance {
             is_available,
+            availability_reported: Some(true),
             currency: "CNY".to_string(),
             total_balance: total,
+            total_balance_reported: Some(true),
             granted_balance: 0.0,
             topped_up_balance: total,
         }
@@ -2470,6 +2476,7 @@ mod tests {
             "id-1".to_string(),
             AccountRuntime {
                 error: None,
+                quota_fetch: QuotaFetchStatus::Live,
                 last_quota: Some((quota_with_weekly(87.0), 1_900_000_000)),
                 last_raw_response: Some(("raw".to_string(), 1_900_000_000)),
                 monthly: Some(MonthlyInfo {
@@ -2489,6 +2496,7 @@ mod tests {
             "id-2".to_string(),
             AccountRuntime {
                 error: Some("凭证无效或已过期，请在设置中重新配置".to_string()),
+                quota_fetch: QuotaFetchStatus::Failed,
                 last_quota: Some((quota_with_weekly(5.0), 1_899_000_000)),
                 last_raw_response: None,
                 monthly: None,
@@ -2509,6 +2517,7 @@ mod tests {
         assert_eq!(p1.account.name, "账号 1");
         assert!(p1.credential);
         assert!(p1.error.is_none());
+        assert_eq!(p1.quota_fetch, QuotaFetchStatus::Live);
         assert_eq!(p1.fetched_at, Some(1_900_000_000));
         assert!(!p1.low_warning, "剩余 87% 不应低额");
         assert!((p1.monthly.as_ref().unwrap().total_pct - 16.12).abs() < 1e-9);
@@ -3029,17 +3038,20 @@ mod tests {
         // 余额 ¥3.20 比 7天剩余 50% 更"差"（启发式同向比较）：tooltip 取 DeepSeek 摘要
         let panel = assemble_panel_state_with(&inner, &settings, &|_| true);
         let tip = worst_account_tooltip(&panel, i18n::Lang::Zh).unwrap();
-        assert_eq!(tip, "\nDS 号 · DeepSeek 余额 ¥3.20", "实际: {tip}");
+        assert_eq!(tip, "\nDS 号 · DeepSeek 人民币余额 ¥3.20", "实际: {tip}");
 
         // 英文摘要
         let tip_en = worst_account_tooltip(&panel, i18n::Lang::En).unwrap();
-        assert!(tip_en.contains("DeepSeek balance ¥3.20"), "实际: {tip_en}");
+        assert!(
+            tip_en.contains("DeepSeek CNY balance ¥3.20"),
+            "实际: {tip_en}"
+        );
 
         // 单个 DeepSeek 账号：无账号名前缀
         let settings_ds = settings_with_accounts(vec![deepseek_account("ds-1", "DS 号")], 20.0);
         let panel_ds = assemble_panel_state_with(&inner, &settings_ds, &|_| true);
         let tip_ds = worst_account_tooltip(&panel_ds, i18n::Lang::Zh).unwrap();
-        assert_eq!(tip_ds, "\nDeepSeek 余额 ¥3.20", "实际: {tip_ds}");
+        assert_eq!(tip_ds, "\nDeepSeek 人民币余额 ¥3.20", "实际: {tip_ds}");
     }
 
     // ---- GLM 账号：Key 校验 / 面板组装与低额判定 ----

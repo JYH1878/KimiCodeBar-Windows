@@ -1,8 +1,8 @@
-//! 面板背景：预设渐变 + 自定义图片两种，互斥共存。
+//! 面板背景：预设材质与自定义图片可以共存，只有一种生效。
 //!
 //! 自定义图片复制进配置目录保存为 `background.<ext>`（不引用用户原始路径，原图被删/移动不受影响），
 //! `settings.background_image` 记录文件名；GIF 动图按需求明确拒绝（先把静态图做扎实）。
-//! 预设是 `settings.background_preset` 里的 id（纯前端 CSS 渐变，后端只校验白名单并存储）。
+//! 预设是 `settings.background_preset` 里的 id，可选择 CSS 渐变或系统磨砂玻璃。
 //! 生效规则：**preset 优先于 image**——上传图片自动清除 preset（切回自定义），
 //! 选预设不动 image（图留着可随时切回），`clear` 两者全清（= 无背景）。
 //! 前端拿图走自定义 `kimibg://` 协议（main.rs 注册，处理器调 `load`）：
@@ -10,8 +10,8 @@
 
 use base64::Engine as _;
 
-/// 预设背景白名单（与前端 styles.css 的 .bg-<id> 渐变一一对应，后端只认这几个 id）
-pub const PRESETS: [&str; 4] = ["night", "aurora", "violet", "ember"];
+/// 预设背景白名单（与前端设置选项对应）。
+pub const PRESETS: [&str; 5] = ["night", "aurora", "violet", "ember", "glass"];
 
 /// 背景图片大小上限（字节）：防误选超大原图把配置目录和 IPC 都撑爆
 const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
@@ -258,7 +258,7 @@ mod tests {
         let dir = use_temp_config_dir();
         let enc = base64::engine::general_purpose::STANDARD;
 
-        // 白名单：四个预设都接受，未知 id 拒绝且不落盘
+        // 白名单：所有预设都接受，未知 id 拒绝且不落盘
         for id in PRESETS {
             set_preset(Some(id)).unwrap();
         }
@@ -268,7 +268,7 @@ mod tests {
                 .unwrap()
                 .background_preset
                 .as_deref(),
-            Some("ember") // 最后一个合法值，未被拒绝的调用覆盖
+            Some("glass") // 最后一个合法值，未被拒绝的调用覆盖
         );
 
         // 有预设时上传图片：自动清预设（切回自定义图），图正常落盘
@@ -278,9 +278,9 @@ mod tests {
         assert_eq!(s.background_image.as_deref(), Some("background.png"));
 
         // 再选预设：image 字段不动（图保留可随时切回）
-        set_preset(Some("night")).unwrap();
+        set_preset(Some("glass")).unwrap();
         let s = crate::storage::load_settings().unwrap();
-        assert_eq!(s.background_preset.as_deref(), Some("night"));
+        assert_eq!(s.background_preset.as_deref(), Some("glass"));
         assert_eq!(s.background_image.as_deref(), Some("background.png"));
         assert!(dir.join("background.png").exists());
 

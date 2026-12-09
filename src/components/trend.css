@@ -1,0 +1,80 @@
+.trend-inspector {
+  position: relative;
+  border-radius: 3px;
+  cursor: crosshair;
+}
+
+.trend-hatch {
+  stroke: var(--border-hover);
+  stroke-opacity: .55;
+  stroke-width: .8;
+}
+
+.trend-cursor {
+  stroke: var(--muted);
+  stroke-width: 1;
+  stroke-dasharray: 2 2;
+}
+
+.trend-gap-label {
+  fill: var(--muted);
+  stroke: var(--card-bg);
+  stroke-width: 3px;
+  paint-order: stroke;
+  font-family: var(--font-ui);
+  font-size: 9px;
+  letter-spacing: .02em;
+  pointer-events: none;
+}
+
+.trend-axis {
+  display: block;
+  width: 100%;
+  height: auto;
+  fill: var(--muted);
+  font: 11px var(--font-num);
+  font-variant-numeric: tabular-nums;
+}
+
+.trend-axis-day {
+  fill: var(--text-2);
+}
+
+.trend-midnight {
+  stroke: var(--border-hover);
+  stroke-opacity: .65;
+  stroke-dasharray: 2 2;
+}
+
+.trend-scale {
+  fill: var(--muted);
+  font-family: var(--font-num);
+  font-size: 9px;
+  font-variant-numeric: tabular-nums;
+}
+
+.trend-readout {
+  position: absolute;
+  top: 2px;
+  left: 0;
+  display: grid;
+  gap: 2px;
+  padding: 4px 7px;
+  background: var(--card-bg);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  color: var(--text-2);
+  font-size: 11px;
+  line-height: 1.4;
+  font-variant-numeric: tabular-nums;
+  pointer-events: none;
+}
+
+.trend-readout strong {
+  color: var(--text);
+}
+
+.trend-readout.at-right {
+  right: 0;
+  left: auto;
+}

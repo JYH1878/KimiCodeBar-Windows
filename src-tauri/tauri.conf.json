@@ -22,7 +22,7 @@
         "skipTaskbar": true,
         "resizable": false,
         "visible": false,
-        "backgroundColor": "#1a1b26"
+        "transparent": true
       },
       {
         "label": "settings",

@@ -6,12 +6,13 @@ import { clearBackgroundImage, isTauri, setBackgroundImage, setBackgroundPreset 
 /** 与后端 background.rs 一致的大小上限（前端先拦一道，免得大文件白跑一趟 IPC） */
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 
-/** 预设背景（与后端 background.rs PRESETS / styles.css .bg-<id> 渐变一致） */
+/** 背景预设与设置界面的色卡标题。 */
 const PRESETS = [
   { id: "night", labelKey: "settings.general.bgPresetNight" },
   { id: "aurora", labelKey: "settings.general.bgPresetAurora" },
   { id: "violet", labelKey: "settings.general.bgPresetViolet" },
   { id: "ember", labelKey: "settings.general.bgPresetEmber" },
+  { id: "glass", labelKey: "settings.general.bgPresetGlass" },
 ] as const;
 
 interface BackgroundRowProps {
@@ -113,6 +114,8 @@ export function BackgroundRow({ preset, imageSet, onChanged }: BackgroundRowProp
             type="button"
             className={`bg-swatch bg-none${preset === null && !imageSet ? " selected" : ""}`}
             title={t("settings.general.backgroundNone")}
+            aria-label={t("settings.general.backgroundNone")}
+            aria-pressed={preset === null && !imageSet}
             disabled={busy}
             onClick={() => void clearAll()}
           />
@@ -122,6 +125,8 @@ export function BackgroundRow({ preset, imageSet, onChanged }: BackgroundRowProp
               type="button"
               className={`bg-swatch bg-${id}${preset === id ? " selected" : ""}`}
               title={t(labelKey)}
+              aria-label={t(labelKey)}
+              aria-pressed={preset === id}
               disabled={busy}
               onClick={() => void choose(id)}
             />
@@ -130,6 +135,8 @@ export function BackgroundRow({ preset, imageSet, onChanged }: BackgroundRowProp
             type="button"
             className={`bg-swatch${preset === null && imageSet ? " selected" : ""}`}
             title={t("settings.general.backgroundCustom")}
+            aria-label={t("settings.general.backgroundCustom")}
+            aria-pressed={preset === null && imageSet}
             disabled={busy}
             onClick={onCustomClick}
           >
@@ -149,6 +156,7 @@ export function BackgroundRow({ preset, imageSet, onChanged }: BackgroundRowProp
         />
       </div>
       <p className="hint-muted">{t("settings.general.backgroundHint")}</p>
+      {preset === "glass" && <p className="hint-muted">{t("settings.general.backgroundGlassHint")}</p>}
       {err !== null && <p className="hint-err">{err}</p>}
     </>
   );

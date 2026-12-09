@@ -1,6 +1,6 @@
 // 主题系统：AppSettings.theme（"system"/"dark"/"light"）解析为实际明暗，
 // 写到根节点 data-theme 属性，styles.css 的 CSS 变量据此切换。
-// 两个入口（panel/settings）挂载时各调用一次 useTheme：
+// 三个入口（panel/settings/widget）挂载时各调用一次 useTheme：
 // 读设置应用一次 → 跟随 settings-changed 广播即时切换 →
 // "system" 模式下监听系统 prefers-color-scheme 变化。
 
@@ -13,6 +13,8 @@ const LIGHT_MQ = window.matchMedia("(prefers-color-scheme: light)");
 
 /** 当前生效的主题设置（模块级记忆，系统主题变化时按它重算） */
 let currentMode: ThemeMode | null = null;
+/** 实时设置与主动预览的代次；首屏读取只接受发起时的同代次结果。 */
+let themeRevision = 0;
 
 /** 解析主题设置为实际明暗：显式 dark/light 直取，其余（system/null/未知值）跟随系统 */
 export function resolveTheme(mode: ThemeMode | null | undefined): "dark" | "light" {
@@ -20,10 +22,16 @@ export function resolveTheme(mode: ThemeMode | null | undefined): "dark" | "ligh
   return LIGHT_MQ.matches ? "light" : "dark";
 }
 
-/** 按设置应用主题：更新模块记忆并把解析结果写到根节点 data-theme */
-export function applyTheme(mode: ThemeMode | null | undefined): void {
+/** 更新模块记忆并写根节点；系统明暗复算不推进代次。 */
+function renderTheme(mode: ThemeMode | null | undefined): void {
   currentMode = mode ?? null;
   document.documentElement.dataset.theme = resolveTheme(mode);
+}
+
+/** 实时设置或用户主动预览：使仍在途的首屏结果失效后应用主题。 */
+export function applyTheme(mode: ThemeMode | null | undefined): void {
+  themeRevision++;
+  renderTheme(mode);
 }
 
 /**
@@ -32,14 +40,24 @@ export function applyTheme(mode: ThemeMode | null | undefined): void {
  */
 export function useTheme(): void {
   useEffect(() => {
+    let alive = true;
+    const initialRevision = themeRevision;
+    const applyInitialTheme = (mode: ThemeMode | null | undefined) => {
+      if (alive && themeRevision === initialRevision) renderTheme(mode);
+    };
     getSettings()
-      .then((s) => applyTheme(s.theme))
-      .catch(() => applyTheme(null));
-    const unlisten = onSettingsChanged((s) => applyTheme(s.theme));
-    // 系统明暗变化：按记忆中的设置重算（dark/light 设置下结果不变，幂等无害）
-    const onSystemChange = () => applyTheme(currentMode);
+      .then((s) => applyInitialTheme(s.theme))
+      .catch(() => applyInitialTheme(null));
+    const unlisten = onSettingsChanged((s) => {
+      if (alive) applyTheme(s.theme);
+    });
+    // 系统明暗只重算当前模式，不让尚未返回的持久化首屏失效。
+    const onSystemChange = () => {
+      if (alive) renderTheme(currentMode);
+    };
     LIGHT_MQ.addEventListener("change", onSystemChange);
     return () => {
+      alive = false;
       unlisten();
       LIGHT_MQ.removeEventListener("change", onSystemChange);
     };

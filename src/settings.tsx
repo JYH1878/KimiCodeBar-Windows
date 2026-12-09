@@ -8,6 +8,7 @@ import i18n, { resolveLang } from "./i18n";
 import { applyTheme, useTheme } from "./theme";
 import type { Account, AppSettings, ThemeMode, UpdateInfo } from "./types";
 import {
+  BACKGROUND_PRESETS,
   checkUpdate,
   exportDiagnostics,
   exportUsageReport,
@@ -24,9 +25,6 @@ import { AccountsCard } from "./components/AccountsCard";
 import { BackgroundRow } from "./components/BackgroundRow";
 import { HotkeyInput } from "./components/HotkeyInput";
 
-/** 预设背景白名单（与后端 background.rs PRESETS / styles.css .bg-<id> 渐变一致；非法 id 按无背景处理） */
-const BG_PRESETS = ["night", "aurora", "violet", "ember"];
-
 /** 通用设置表单的本地状态（数字输入框先按字符串持有，保存时解析钳制） */
 interface GeneralForm {
   refreshMin: string;
@@ -34,13 +32,11 @@ interface GeneralForm {
   adaptiveRefresh: boolean;
   lowWarn: boolean;
   threshold: string;
-  /** DeepSeek 低余额告警阈值（元，默认 5） */
+  /** DeepSeek 低余额告警线（人民币元，默认 5） */
   deepseekThreshold: string;
   autostart: boolean;
   /** 极简模式：开后面板只显示 7 天 / 5 小时额度条（窗口压矮），默认关 */
   minimalMode: boolean;
-  /** Kimi Code 状态栏额度显示：开后面板保存时后端写/摘 ~/.kimi-code/tui.toml，默认关 */
-  statuslineEnabled: boolean;
   /** 全局热键文本（由 HotkeyInput 录制写入，保存时 trim，空串→null 禁用） */
   hotkey: string;
   /** 界面语言（"system"/"zh"/"en"，改动立即本地预览，随保存持久化） */
@@ -51,6 +47,7 @@ interface GeneralForm {
   extraDirs: string;
   /** 桌面悬浮球开关（issue #58，默认关；翻转随保存生效，后端建/毁窗口） */
   widgetEnabled: boolean;
+  widgetMode: AppSettings["widget_mode"];
   /** 悬浮球「全屏应用时自动隐藏」（默认开；关 = 球常驻，被藏的球随保存恢复） */
   widgetAutoHide: boolean;
   /** 悬浮球不透明度 0.3–1.0（滑块按百分比展示/编辑） */
@@ -78,12 +75,12 @@ function SettingsApp() {
     deepseekThreshold: "5",
     autostart: false,
     minimalMode: false,
-    statuslineEnabled: false,
     hotkey: "",
     language: "system",
     theme: "system",
     extraDirs: "",
     widgetEnabled: false,
+    widgetMode: "ball",
     widgetAutoHide: true,
     widgetOpacity: 1,
     widgetCenter: "auto",
@@ -129,7 +126,7 @@ function SettingsApp() {
 
   /** 按设置同步背景（与面板 panel.tsx 同一套逻辑）：预设白名单校验 + 自定义图协议 URL 加版本 query */
   const syncBackground = useCallback((preset: string | null | undefined, filename: string | null | undefined) => {
-    const p = preset && BG_PRESETS.includes(preset) ? preset : null;
+    const p = preset && BACKGROUND_PRESETS.includes(preset) ? preset : null;
     const name = filename ?? null;
     if (p === bgRef.current.preset && name === bgRef.current.image) return;
     bgRef.current = { preset: p, image: name };
@@ -168,12 +165,12 @@ function SettingsApp() {
           deepseekThreshold: String(s.deepseek_warn_threshold),
           autostart: s.autostart,
           minimalMode: s.minimal_mode,
-          statuslineEnabled: s.statusline_enabled,
           hotkey: s.hotkey ?? "",
           language: s.language ?? "system",
           theme: s.theme ?? "system",
           extraDirs: (s.extra_scan_dirs ?? []).join("\n"),
           widgetEnabled: s.widget_enabled,
+          widgetMode: s.widget_mode ?? "ball",
           widgetAutoHide: s.widget_auto_hide,
           widgetOpacity: s.widget_opacity,
           widgetCenter: s.widget_center_metric ?? "auto",
@@ -278,8 +275,6 @@ function SettingsApp() {
       deepseek_warn_threshold: deepseekThreshold,
       autostart: form.autostart,
       minimal_mode: form.minimalMode,
-      // Kimi Code 状态栏额度显示：开关随保存设置由后端写/摘 ~/.kimi-code/tui.toml（同 autostart 先例）
-      statusline_enabled: form.statuslineEnabled,
       // 热键 trim 后提交，空串→null 禁用；后端保存时重新注册，冲突会抛中文错误
       hotkey: form.hotkey.trim() === "" ? null : form.hotkey.trim(),
       // 语言随通用设置一起持久化；保存成功后后端广播 settings-changed
@@ -292,6 +287,7 @@ function SettingsApp() {
       extra_scan_dirs: extraDirs,
       // 悬浮球（issue #58）：位置/贴边三字段不透传（后端 merge 保留磁盘值，只由拖拽命令落盘）
       widget_enabled: form.widgetEnabled,
+      widget_mode: form.widgetMode,
       widget_auto_hide: form.widgetAutoHide,
       widget_opacity: Math.min(1, Math.max(0.3, form.widgetOpacity)),
       widget_center_metric: form.widgetCenter === "auto" ? null : form.widgetCenter,
@@ -380,7 +376,9 @@ function SettingsApp() {
     bgPreset === null && bgImage !== null
       ? { backgroundImage: `linear-gradient(var(--bg-scrim), var(--bg-scrim)), url("${bgImage}")` }
       : undefined;
-  const settingsCls = `settings${bgPreset !== null || bgImage !== null ? " has-bg" : ""}${bgPreset !== null ? ` bg-${bgPreset}` : ""}`;
+  const settingsCls = bgPreset === "glass"
+    ? "settings"
+    : `settings${bgPreset !== null || bgImage !== null ? " has-bg" : ""}${bgPreset !== null ? ` bg-${bgPreset}` : ""}`;
 
   // 首屏加载中
   if (settings === null && loadError === null) {
@@ -511,16 +509,6 @@ function SettingsApp() {
                 onChange={(e) => setForm((f) => ({ ...f, minimalMode: e.target.checked }))}
               />
             </div>
-            <div className="form-row">
-              <label htmlFor="statusline">{t("settings.statusline")}</label>
-              <input
-                id="statusline"
-                type="checkbox"
-                checked={form.statuslineEnabled}
-                onChange={(e) => setForm((f) => ({ ...f, statuslineEnabled: e.target.checked }))}
-              />
-            </div>
-            <p className="hint-muted">{t("settings.statuslineHint")}</p>
             <HotkeyInput
               value={form.hotkey}
               onChange={(v) => setForm((f) => ({ ...f, hotkey: v }))}
@@ -570,14 +558,15 @@ function SettingsApp() {
             />
             {generalError !== null && <p className="hint-err">{generalError}</p>}
             <div className="row-end">
-              {generalSaved && <span className="hint-ok">{t("settings.general.saved")}</span>}
+              {generalSaved && <span className="hint-ok" role="status">{t("settings.general.saved")}</span>}
               <button
                 type="button"
                 className="btn primary"
                 onClick={() => void saveGeneral()}
                 disabled={savingGeneral}
+                aria-busy={savingGeneral}
               >
-                {t("settings.general.save")}
+                {savingGeneral ? t("settings.general.saving") : t("settings.general.save")}
               </button>
             </div>
           </>
@@ -585,7 +574,7 @@ function SettingsApp() {
       </section>
 
       {/* E. 悬浮球（折叠卡片，issue #58）：开关 / 透明度 / 中心数字口径 / 显示账号 */}
-      <section className="scard">
+      <section className="scard widget-settings">
         <button
           type="button"
           className="collapse-head"
@@ -606,7 +595,21 @@ function SettingsApp() {
                 onChange={(e) => setForm((f) => ({ ...f, widgetEnabled: e.target.checked }))}
               />
             </div>
-            <p className="hint-muted">{t("settings.widget.enabledHint")}</p>
+            <div className="form-row">
+              <label htmlFor="widget-mode">{t("settings.widget.mode")}</label>
+              <select
+                id="widget-mode"
+                className="input"
+                value={form.widgetMode}
+                onChange={(e) => setForm((f) => ({ ...f, widgetMode: e.target.value === "bar" ? "bar" : "ball" }))}
+              >
+                <option value="ball">{t("settings.widget.ball")}</option>
+                <option value="bar">{t("settings.widget.bar")}</option>
+              </select>
+            </div>
+            <p className="hint-muted widget-mode-hint">
+              {form.widgetMode === "bar" ? t("settings.widget.barHint") : t("settings.widget.ballHint")}
+            </p>
             <div className="form-row">
               <label htmlFor="widget-auto-hide">{t("settings.widget.autoHide")}</label>
               <input
@@ -637,6 +640,7 @@ function SettingsApp() {
               <label htmlFor="widget-center">{t("settings.widget.center")}</label>
               <select
                 id="widget-center"
+                disabled={form.widgetMode === "bar"}
                 className="input"
                 value={form.widgetCenter}
                 onChange={(e) => setForm((f) => ({ ...f, widgetCenter: e.target.value }))}
@@ -668,14 +672,15 @@ function SettingsApp() {
             {/* 分区自带保存（与通用设置共用同一保存流）：不必翻回上面的卡片找按钮 */}
             {generalError !== null && <p className="hint-err">{generalError}</p>}
             <div className="row-end">
-              {generalSaved && <span className="hint-ok">{t("settings.general.saved")}</span>}
+              {generalSaved && <span className="hint-ok" role="status">{t("settings.general.saved")}</span>}
               <button
                 type="button"
                 className="btn primary"
                 onClick={() => void saveGeneral()}
                 disabled={savingGeneral}
+                aria-busy={savingGeneral}
               >
-                {t("settings.general.save")}
+                {savingGeneral ? t("settings.general.saving") : t("settings.general.save")}
               </button>
             </div>
           </>

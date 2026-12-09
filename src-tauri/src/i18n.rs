@@ -127,22 +127,16 @@ pub fn quota_summary(lang: Lang, quota: &KimiQuota) -> String {
     parts.join(" · ")
 }
 
-/// DeepSeek 余额摘要（托盘 tooltip 用），如 "DeepSeek 余额 ¥3.20"
-/// （英文 "DeepSeek balance ¥3.20"）；币种无符号时以币种代码前缀（"USD 3.20"）
+/// DeepSeek 人民币余额摘要（托盘 tooltip / 通知共用）。
+/// 外币或缺失金额返回“人民币余额未知”，不展示其他币种。
 pub fn deepseek_summary(lang: Lang, balance: &crate::deepseek::models::DeepSeekBalance) -> String {
-    let amount = money_text(&balance.currency, balance.total_balance);
-    match lang {
-        Lang::Zh => format!("DeepSeek 余额 {amount}"),
-        Lang::En => format!("DeepSeek balance {amount}"),
-    }
-}
-
-/// 金额格式化：CNY/USD 用符号前缀，其余币种用代码前缀；保留两位小数
-fn money_text(currency: &str, amount: f64) -> String {
-    match currency {
-        "CNY" => format!("¥{amount:.2}"),
-        "USD" => format!("${amount:.2}"),
-        other => format!("{other} {amount:.2}"),
+    let amount =
+        crate::deepseek::models::valid_cny_amount(balance).map(|value| format!("¥{value:.2}"));
+    match (lang, amount) {
+        (Lang::Zh, Some(amount)) => format!("DeepSeek 人民币余额 {amount}"),
+        (Lang::En, Some(amount)) => format!("DeepSeek CNY balance {amount}"),
+        (Lang::Zh, None) => "DeepSeek 人民币余额未知".to_string(),
+        (Lang::En, None) => "DeepSeek CNY balance unknown".to_string(),
     }
 }
 
@@ -254,8 +248,10 @@ mod tests {
     fn deepseek_balance(currency: &str, total: f64) -> crate::deepseek::models::DeepSeekBalance {
         crate::deepseek::models::DeepSeekBalance {
             is_available: true,
+            availability_reported: Some(true),
             currency: currency.to_string(),
             total_balance: total,
+            total_balance_reported: Some(true),
             granted_balance: 0.0,
             topped_up_balance: total,
         }
@@ -264,15 +260,28 @@ mod tests {
     #[test]
     fn deepseek_summary_zh_and_en_formats() {
         let b = deepseek_balance("CNY", 3.2);
-        assert_eq!(deepseek_summary(Lang::Zh, &b), "DeepSeek 余额 ¥3.20");
-        assert_eq!(deepseek_summary(Lang::En, &b), "DeepSeek balance ¥3.20");
+        assert_eq!(deepseek_summary(Lang::Zh, &b), "DeepSeek 人民币余额 ¥3.20");
+        assert_eq!(deepseek_summary(Lang::En, &b), "DeepSeek CNY balance ¥3.20");
     }
 
     #[test]
-    fn deepseek_summary_unknown_currency_uses_code() {
-        let b = deepseek_balance("EUR", 8.5);
-        assert!(deepseek_summary(Lang::Zh, &b).contains("EUR 8.50"));
-        let usd = deepseek_balance("USD", 8.5);
-        assert!(deepseek_summary(Lang::En, &usd).contains("$8.50"));
+    fn deepseek_summary_foreign_or_missing_amount_is_cny_unknown() {
+        for currency in ["EUR", "USD"] {
+            let balance = deepseek_balance(currency, 8.5);
+            assert_eq!(
+                deepseek_summary(Lang::Zh, &balance),
+                "DeepSeek 人民币余额未知"
+            );
+            assert_eq!(
+                deepseek_summary(Lang::En, &balance),
+                "DeepSeek CNY balance unknown"
+            );
+        }
+        let mut missing = deepseek_balance("CNY", 0.0);
+        missing.total_balance_reported = Some(false);
+        assert_eq!(
+            deepseek_summary(Lang::Zh, &missing),
+            "DeepSeek 人民币余额未知"
+        );
     }
 }

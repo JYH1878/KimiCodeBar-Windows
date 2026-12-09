@@ -28,6 +28,59 @@ static RESIZE_ANIM_TARGET: AtomicU64 = AtomicU64::new(0);
 /// （不顶序号、不重启动画），吸收内容测高的亚像素级抖动
 const RESIZE_TARGET_DEBOUNCE: f64 = 4.0;
 
+/// 只有主面板可切换 Desktop Acrylic。CSS 在系统接受材质前始终绘制实色。
+#[tauri::command]
+pub fn set_panel_glass(window: WebviewWindow, enabled: bool, dark: bool) -> bool {
+    if window.label() != "main" {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Graphics::Dwm::{
+            DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMSBT_AUTO,
+            DWMSBT_TRANSIENTWINDOW, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE,
+        };
+        use windows_sys::Win32::UI::Controls::MARGINS;
+
+        let Ok(hwnd) = window.hwnd() else {
+            return false;
+        };
+        let set_attribute = |attribute: i32, value: i32| unsafe {
+            DwmSetWindowAttribute(
+                hwnd.0,
+                attribute as u32,
+                std::ptr::addr_of!(value).cast(),
+                std::mem::size_of_val(&value) as u32,
+            ) >= 0
+        };
+        let extend_frame = |margin| {
+            let margins = MARGINS {
+                cxLeftWidth: margin,
+                cxRightWidth: margin,
+                cyTopHeight: margin,
+                cyBottomHeight: margin,
+            };
+            unsafe { DwmExtendFrameIntoClientArea(hwnd.0, &margins) >= 0 }
+        };
+
+        if enabled && set_attribute(DWMWA_SYSTEMBACKDROP_TYPE, DWMSBT_TRANSIENTWINDOW) {
+            set_attribute(DWMWA_USE_IMMERSIVE_DARK_MODE, i32::from(dark));
+            if extend_frame(-1) {
+                return true;
+            }
+        }
+        extend_frame(0);
+        set_attribute(DWMWA_SYSTEMBACKDROP_TYPE, DWMSBT_AUTO);
+        set_attribute(DWMWA_USE_IMMERSIVE_DARK_MODE, 0);
+        false
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (enabled, dark);
+        false
+    }
+}
+
 /// ease-out cubic 缓动：起步快、收尾稳
 fn ease_out_cubic(t: f64) -> f64 {
     1.0 - (1.0 - t).powi(3)

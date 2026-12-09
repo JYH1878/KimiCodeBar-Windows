@@ -235,8 +235,7 @@ where
     }
     // 远程额外扫描目录（设置里手填的 UNC/Samba 路径，issue #57 上半）：只覆盖 Kimi Code
     // 的 sessions/**/wire.jsonl，ZCode/Claude 等 harness 目录仍只认本机、不做远程。
-    // 铁规：走独立通道，绝不并进 cli_homes——那函数被 statusline 复用，混进远程目录
-    // 会往远程 home 写 tui.toml。
+    // 铁规：走独立只读扫描通道，绝不并进本机 cli_homes 枚举。
     // 已知风险：UNC 是阻塞 IO 无超时，服务器睡眠/断网会卡住本轮后台扫描
     // （扫描本就跑在 spawn_blocking，不卡 UI，只是本轮结果晚到）。
     for dir in crate::storage::load_settings()
@@ -817,8 +816,7 @@ struct OpenCodeDbState {
 // ---------------------------------------------------------------------------
 
 /// 未归属桶的键：凭证比对全不中 / 第三方路由的事件进此桶，不做任何 UI 展示。
-/// pub(crate)：statusline 归属判定要比较返回值是否落入此桶
-pub(crate) const UNASSIGNED_BUCKET: &str = "unassigned";
+const UNASSIGNED_BUCKET: &str = "unassigned";
 
 /// 归属路由（模型 → 哪条凭证比对通道）
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -860,12 +858,10 @@ struct AccountCreds {
 }
 
 /// 一次扫描的归属上下文：CLI 凭证快照 + 各账号凭证快照 + 模型路由表。
-/// pub(crate)：statusline 的账号解析（statusline.rs）经由 snapshot_attribution /
-/// attribute_cli 复用，类型需与这两个 pub(crate) 函数同可见
 #[derive(Debug, Default, Clone)]
-pub(crate) struct Attribution {
+struct Attribution {
     cli: CliCredentials,
-    /// (账号 id, 凭证)，Kimi 与 GLM 账号（GLM 账号同在此列表，statusline 解析依赖此结构）
+    /// (账号 id, 凭证)，Kimi 与 GLM 账号
     kimi_accounts: Vec<(String, AccountCreds)>,
     /// (账号 id, 凭证)，DeepSeek 账号
     deepseek_accounts: Vec<(String, AccountCreds)>,
@@ -946,7 +942,7 @@ fn attribute(model: &str, attribution: &Attribution) -> String {
             UNASSIGNED_BUCKET.to_string()
         }
         Route::Glm => {
-            // GLM 账号与 Kimi 账号同列在 kimi_accounts（不拆列表，statusline 依赖）；
+            // GLM 账号与 Kimi 账号同列在 kimi_accounts；
             // 任一把 GLM key 命中其主/额外 key 即归该账号
             if let Some((id, _)) = attribution.cli.glm_api_keys.iter().find_map(|key| {
                 attribution
@@ -962,13 +958,12 @@ fn attribute(model: &str, attribution: &Attribution) -> String {
     }
 }
 
-/// statusline 专用归属（pub(crate)：statusline.rs 的账号解析用它）：
-/// statusline 进程没有事件模型可路由，直接按 CLI 侧凭证通道判定——
+/// step.end 缺 model 时的 CLI 归属兜底：直接按 CLI 侧凭证通道判定——
 /// 优先 Kimi 通道（api_key 比对 → OAuth user_id 比对；GLM key 也在
 /// managed:kimi-code 槽位，同走此通道）；未命中再走 DeepSeek 通道兜底
 /// （一个 home 双 provider 的场景）；两者都不中且快照含 GLM key 时走
 /// GLM 兜底（用 "glm" 作模型名触发 Glm 路由）；全不中返回未归属桶键
-pub(crate) fn attribute_cli(attribution: &Attribution) -> String {
+fn attribute_cli(attribution: &Attribution) -> String {
     let kimi_bucket = attribute("managed:kimi-code", attribution);
     if kimi_bucket != UNASSIGNED_BUCKET {
         return kimi_bucket;
@@ -994,8 +989,7 @@ pub(crate) fn attribute_cli(attribution: &Attribution) -> String {
 /// （keyring 主 key + 额外 key / OAuth user_id，与 home 无关，逐 home 快照时每次重读）。
 /// 所有读取失败（文件缺失/损坏、keyring 错误、凭证未配置）一律容忍为空——扫描永不失败；
 /// 某 home 快照为空时该 home 的事件全部进未归属桶，机器级活跃判定不受影响。
-/// pub(crate)：statusline 的账号解析（statusline.rs）要复用同一份快照
-pub(crate) fn snapshot_attribution(home: &Path) -> Attribution {
+fn snapshot_attribution(home: &Path) -> Attribution {
     let mut attribution = Attribution::default();
     // [providers] 全部段的 api_key（GLM 反向提取用；段名不限，见下）
     let mut provider_keys: Vec<String> = Vec::new();
@@ -1513,9 +1507,7 @@ fn resolve_secondary_model() -> Option<String> {
 /// 防备份目录重复计数；默认 home 自身不带横线，不会被 glob 重复匹配。
 /// 合法 home 判定：是目录、含 sessions/ 子目录、且含 config.toml 或 credentials/ 之一。
 /// 返回顺序确定：默认 home（若合法）在前，其余按路径字典序。
-/// pub：statusline 的 tui.toml 写/摘目标与 bin 侧 save_settings 同步都枚举它
-/// （跨 crate 访问，不能 pub(crate)）
-pub fn cli_homes(home_root: &Path) -> Vec<PathBuf> {
+fn cli_homes(home_root: &Path) -> Vec<PathBuf> {
     let mut homes = Vec::new();
     let default_home = home_root.join(".kimi-code");
     if is_valid_cli_home(&default_home) {

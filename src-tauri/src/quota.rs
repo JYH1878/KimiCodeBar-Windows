@@ -119,7 +119,7 @@ pub fn parse_usage(json: &str) -> Result<KimiQuota, QuotaError> {
         serde_json::from_str(json).map_err(|e| QuotaError::Parse(e.to_string()))?;
 
     // 7 天窗口：顶层 usage 段
-    let weekly = resp.usage.as_ref().map(|u| {
+    let weekly = resp.usage.as_ref().and_then(|u| {
         make_detail(
             u.limit.as_deref(),
             u.used.as_deref(),
@@ -137,7 +137,7 @@ pub fn parse_usage(json: &str) -> Result<KimiQuota, QuotaError> {
             ls.iter()
                 .find(|l| l.window.as_ref().and_then(|w| w.duration) == Some(300))
         })
-        .map(|entry| {
+        .and_then(|entry| {
             let d = entry.detail.as_ref();
             make_detail(
                 d.and_then(|x| x.limit.as_deref()),
@@ -153,7 +153,7 @@ pub fn parse_usage(json: &str) -> Result<KimiQuota, QuotaError> {
         if t.limit.is_none() && t.remaining.is_none() {
             return None;
         }
-        let d = make_detail(t.limit.as_deref(), None, t.remaining.as_deref(), None);
+        let d = make_detail(t.limit.as_deref(), None, t.remaining.as_deref(), None)?;
         Some(TotalQuotaInfo {
             limit: d.limit,
             remaining: d.remaining,
@@ -196,12 +196,17 @@ pub fn needs_low_warning(quota: &KimiQuota, threshold_pct: f64) -> bool {
 }
 
 /// DeepSeek 低余额判定（仅在最近一次获取成功的前提下调用，失败账号永不低额）：
-/// 余额不可用（is_available=false）或总余额严格低于阈值（元）即低额。
+/// 明确报告服务不可用，或有效人民币余额严格低于人民币告警线。
+/// 外币、缺失金额及未报告不可用状态的旧缓存不参与金额告警。
 pub fn deepseek_needs_low_warning(
     balance: &crate::deepseek::models::DeepSeekBalance,
     threshold_yuan: f64,
 ) -> bool {
-    !balance.is_available || balance.total_balance < threshold_yuan
+    let unavailable = balance.availability_reported == Some(true) && !balance.is_available;
+    unavailable
+        || (threshold_yuan > 0.0
+            && crate::deepseek::models::valid_cny_amount(balance)
+                .is_some_and(|amount| amount < threshold_yuan))
 }
 
 /// 构造单条用量明细（移植 C# `MakeDetail`，百分比改为剩余语义）。
@@ -210,10 +215,10 @@ fn make_detail(
     used: Option<&str>,
     remaining: Option<&str>,
     reset_time: Option<&str>,
-) -> QuotaDetail {
-    let li = parse_num(limit).unwrap_or(0.0);
+) -> Option<QuotaDetail> {
+    let li = parse_num(limit).filter(|limit| *limit > 0.0)?;
 
-    // used 缺失（或非法）时用 limit - remaining 反推；两者都缺则按 0 已用
+    // used 缺失（或非法）时用 limit - remaining 反推；两者都缺则保留 proto3 的零值兼容。
     let us = match parse_num(used) {
         Some(v) => v,
         None => match parse_num(remaining) {
@@ -223,16 +228,15 @@ fn make_detail(
     };
     // remaining 一律由 limit - used 反推（与 C# 一致，不信任两端同时给出的不一致数据）
     let re = (li - us).max(0.0);
-    // 剩余百分比（本应用统一剩余语义；Mac 版是已用%）
-    let pct = if li > 0.0 { re / li * 100.0 } else { 0.0 };
+    let pct = re / li * 100.0;
 
-    QuotaDetail {
+    Some(QuotaDetail {
         used: us,
         limit: li,
         remaining: re,
         reset_time: parse_reset_time(reset_time),
         percent_remaining: pct,
-    }
+    })
 }
 
 /// 构造加油包钱包（处理余额 1e-8 换算与 proto3 缺省布尔）。
@@ -298,8 +302,10 @@ mod tests {
     fn balance(is_available: bool, total: f64) -> DeepSeekBalance {
         DeepSeekBalance {
             is_available,
+            availability_reported: Some(true),
             currency: "CNY".to_string(),
             total_balance: total,
+            total_balance_reported: Some(true),
             granted_balance: 0.0,
             topped_up_balance: total,
         }
@@ -311,6 +317,25 @@ mod tests {
         assert!(deepseek_needs_low_warning(&balance(true, 3.20), 5.0));
         // 余额不可用：无论金额都低额
         assert!(deepseek_needs_low_warning(&balance(false, 100.0), 5.0));
+    }
+
+    #[test]
+    fn foreign_missing_and_unreported_amounts_never_trigger_amount_alerts() {
+        let mut foreign = balance(true, 1.0);
+        foreign.currency = "USD".into();
+        assert!(!deepseek_needs_low_warning(&foreign, 5.0));
+        foreign.currency = "EUR".into();
+        assert!(!deepseek_needs_low_warning(&foreign, 5.0));
+
+        let mut missing = balance(true, 0.0);
+        missing.total_balance_reported = Some(false);
+        assert!(!deepseek_needs_low_warning(&missing, 5.0));
+        missing.total_balance_reported = None;
+        assert!(!deepseek_needs_low_warning(&missing, 5.0));
+
+        let mut legacy_availability = balance(false, 100.0);
+        legacy_availability.availability_reported = Some(false);
+        assert!(!deepseek_needs_low_warning(&legacy_availability, 5.0));
     }
 
     #[test]

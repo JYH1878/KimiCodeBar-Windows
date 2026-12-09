@@ -21,17 +21,17 @@ Built with **Tauri 2 + Rust + React**: installer under 5 MB, ~10–20 MB RAM in 
 
 - **System tray app**: left-click pops up the usage panel (positioned above the tray icon, auto-hides on focus loss); right-click menu (Refresh / Settings / Exit)
 - **Dual quota windows**: used percentage, remaining amount and reset countdown for both the 7-day and 5-hour rolling windows
-- **Floating widget**: a glanceable orb for your quota without opening the panel — outer ring for the 7-day window, inner ring for the 5-hour window, with the tightest window's percentage in the center (pin it to 5-hour or 7-day in Settings); drag it anywhere — push it to the left/right screen edge and it collapses into a slim strip, hover to expand; it hides itself while a full-screen app is active and returns afterwards (toggleable in Settings; only true full-screen counts, immune to occasional system misreports); adjustable opacity and account selection (defaults to the tightest account); balance-only accounts such as DeepSeek show their balance scaled to the alert threshold. Enable it in Settings → Floating widget (off by default)
+- **Floating widget**: choose Orbit or a compact dual rail in Settings. Orbit shows the tightest quota window by default and can be pinned to a specific window. The dual rail shows the 5-hour and 7-day quotas. Balance accounts show the amount. Drag the widget to the left, right, or top edge of the desktop work area to collapse it. Hover to expand, move away to collapse, or click to open the panel. Account selection, opacity and full-screen auto-hide are configurable. The widget is off by default.
 - **Membership & wallet**: shows membership tier (Andante / Moderato / Allegretto / Allegro), Booster wallet balance and monthly usage
 - **Monthly totals**: combined Kimi + Code monthly usage from the web console (paste the web refresh_token once in Settings; the app renews it automatically)
 - **Local token stats**: scans local `wire.jsonl` session logs for per-day token consumption (today/yesterday + 7-day bar chart + today's per-model breakdown + 10-minute output rate + cache hit rate) — no API needed; tracked per account (auto-attributed by CLI credentials, covering every `~/.kimi-code-*` home from `KIMI_CODE_HOME` multi-instance setups); also picks up Claude Code, Codex, OpenCode and ZCode (Zhipu's own CLI) local logs, attributed to registered accounts by exact API-key match; multiple keys of the same account used across tools can be registered as "extra keys" in Settings (up to 5 per account) to aggregate usage — keys are matched in memory only, never persisted or sent anywhere; also auto-discovers Kimi Code homes inside local WSL distros (reads distro names from the registry, scans `\\wsl.localhost\<distro>\home\*\.kimi-code` and `root\.kimi-code`, same credential attribution, no setup needed); GLM accounts get the same treatment (GLM keys from Kimi Code custom provider sections and from ZCode's Coding Plan are matched against registered account keys; a one-time full rescan on upgrade backfills history)
-- **Usage trend chart**: 24-hour dual-line history (7-day / 5-hour), recorded locally — facts only, no prediction; detail pages annotate today's usage with "(X.X% of weekly quota)", the same-day delta of the official weekly quota (Kimi / GLM; not shown for balance-only accounts like DeepSeek)
+- **Usage trend chart**: a local 24-hour chart for the 7-day and 5-hour windows. The axis uses local time. Hover or use the arrow keys to inspect a sample and its used percentages. The chart breaks the lines and hatches gaps longer than 30 minutes. Today’s usage also shows that day’s change in official weekly quota usage for Kimi and GLM.
 - **Light / dark theme**: follows the system or switch manually
 - **Panel background**: preset gradients (Night / Aurora / Violet / Ember, each adapted to light & dark themes) or a custom image (PNG / JPG / WebP, ≤10MB), with translucent frosted cards
 - **Panel mascot**: an animated blue dumpling (vector SVG) in the bottom-left corner of the panel — blinks and glances around, adapts to light/dark themes; purely decorative
 - **Multi-account**: up to 10 accounts, one per panel page with a phone-style horizontal pager (wheel / drag / dot navigation, plus a trailing "+" for quick add); manage accounts in Settings (rename / reorder / delete). Legacy single-account data migrates to "Account 1" automatically on upgrade
 - **Overview page**: the panel opens on an "Overview" page that shows every account at a glance — Kimi / GLM accounts get two mini progress bars (5-hour & 7-day: used %, remaining and reset countdown), DeepSeek accounts show their total balance and currency; low-quota accounts are highlighted in red; click any row to jump straight to that account's detail page, with wheel / drag / dot paging unchanged. In minimal mode it collapses to one line of key numbers per account
-- **DeepSeek balance**: DeepSeek platform accounts join as a new account type (up to 10 accounts across all providers) — paste a platform API key to get a dedicated panel page showing total balance, granted / topped-up breakdown, currency and account status; low balance (threshold default ¥5, configurable) or an unavailable account triggers the same red alert
+- **DeepSeek balance**: DeepSeek platform accounts join as a new account type (up to 10 accounts across all providers) — paste a platform API key to get a dedicated panel page showing total balance, granted / topped-up breakdown and account status; amounts and the alert threshold use CNY only. Without a reliable CNY amount, the UI reports an unknown CNY balance instead of converting or mixing currencies, and suppresses amount-based alerts. A valid CNY balance below the threshold (default ¥5, configurable) or an explicitly unavailable account triggers the same red alert
 - **GLM Coding Plan quota**: Zhipu GLM Coding Plan accounts join as a new account type — paste a platform API key to get a dedicated panel page with 5-hour / weekly quota windows (credit-based plans show real credit balances), plan tier and reset countdown; low remaining triggers the same red alert
 - **Two sign-in methods**
   - **API Key**: paste a `sk-kimi-` key, stored in Windows Credential Manager
@@ -43,21 +43,18 @@ Built with **Tauri 2 + Rust + React**: installer under 5 MB, ~10–20 MB RAM in 
 - **Auto update**: silently checks GitHub Releases; an update badge appears in the panel when a new version is available
 - **Global hotkey**: summon/dismiss the panel anywhere (e.g. `Ctrl+Shift+K`, record it by pressing the combo in Settings, off by default)
 - **CLI mode**: `kimicodebar.exe --status` prints quota JSON for scripts and CI (exit codes 0/1/2)
-- **Kimi Code status line**: one toggle in Settings pins your quota to the Kimi Code terminal footer (model and cwd kept, 5-hour / 7-day remaining and plan tier appended, ⚠ prefix when low); reads the local cache with zero network cost and wires up all `~/.kimi-code-*` CLI homes automatically
 - **Usage export**: one-click CSV/JSON export of your usage history for expense reports and reviews
 - **Launch at login**: optional, one toggle in Settings
 
 ## Screenshots
 
 <p>
-  <img src="docs/screenshots/panel.png" width="230" alt="Usage panel">
-  &nbsp;&nbsp;
-  <img src="docs/screenshots/settings1.png" width="330" alt="Settings (sign-in & general)">
-  &nbsp;&nbsp;
-  <img src="docs/screenshots/settings2.png" width="330" alt="Settings (diagnostics & logs)">
+  <img src="docs/screenshots/tray-detail.png" width="230" alt="Quota detail and trend">
+  <img src="docs/screenshots/tray-overview.png" width="230" alt="Multi-account quota overview">
+  <img src="docs/screenshots/widget-settings.png" width="330" alt="Floating widget settings">
 </p>
 
-*(Screenshots show the light theme; dark theme and English UI are available in Settings.)*
+Screenshots use demo data and show the light theme. Dark theme and English are available in Settings.
 
 ## Install
 

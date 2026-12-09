@@ -1,3 +1,5 @@
+/// <reference types="vite/client" />
+
 // 前端 ↔ 后端 IPC 封装。
 // 命令名为架构方钉死的契约：get_panel_state / refresh_now / open_settings；
 // 后端状态变化时广播事件 quota-updated（payload 为 PanelState JSON）。
@@ -12,6 +14,7 @@ import type {
   AppSettings,
   CredentialStatus,
   DailyUsage,
+  DeepSeekBalance,
   DeviceLoginState,
   HistoryPoint,
   LocalUsageStats,
@@ -25,6 +28,8 @@ import type {
  *  注意：Tauri v2 只在 withGlobalTauri=true 时注入 window.__TAURI__，
  *  恒定存在的是 __TAURI_INTERNALS__（IPC 初始化脚本注入），探测必须用它。 */
 export const isTauri = "__TAURI_INTERNALS__" in window;
+/** 与后端的预设白名单对应。 */
+export const BACKGROUND_PRESETS = ["night", "aurora", "violet", "ember", "glass"];
 
 // mock 的重置时间写成相对当前时间的未来值，倒计时展示更真实
 const MOCK_WEEKLY_RESET = new Date(Date.now() + 3 * 24 * 3600 * 1000).toISOString();
@@ -149,9 +154,71 @@ const MOCK_STATE: PanelState = {
   ],
 };
 
+/** 浏览器演示：full 复核 100% 与空条，total 复核总额卡的同一剩余口径。 */
+function mockPanelState(): PanelState {
+  const variant = new URLSearchParams(window.location.search).get("mock");
+  if (variant?.startsWith("ds-")) {
+    const balance: DeepSeekBalance = {
+      ...MOCK_DEEPSEEK_BALANCE,
+      availability_reported: true,
+      total_balance_reported: true,
+    };
+    if (variant === "ds-usd" || variant === "ds-eur") balance.currency = variant === "ds-usd" ? "USD" : "EUR";
+    if (variant === "ds-legacy-usd") {
+      balance.currency = "USD";
+      delete balance.availability_reported;
+      delete balance.total_balance_reported;
+    }
+    if (variant === "ds-missing") balance.total_balance_reported = false;
+    if (variant === "ds-zero" || variant === "ds-unavailable") {
+      balance.total_balance = 0;
+      balance.granted_balance = 0;
+      balance.topped_up_balance = 0;
+    }
+    if (variant === "ds-equal") balance.total_balance = 5;
+    if (variant === "ds-low") balance.total_balance = 4.99;
+    if (variant === "ds-unavailable") {
+      balance.is_available = false;
+    }
+    return {
+      ...MOCK_STATE,
+      accounts: MOCK_STATE.accounts.map((account, index) => index !== 2 ? account : {
+        ...account,
+        low_warning: variant === "ds-low" || variant === "ds-unavailable",
+        deepseek_balance: balance,
+      }),
+    };
+  }
+  if (variant !== "full" && variant !== "total") return MOCK_STATE;
+  const first = MOCK_STATE.accounts[0];
+  const quota = first.quota;
+  if (quota?.five_hour == null || quota.weekly == null) return MOCK_STATE;
+  const fiveHour = quota.five_hour;
+  const weekly = quota.weekly;
+  const withTotal = variant === "total"
+    ? { ...quota, total: { used: 1000, limit: 2000, remaining: 1000, percent_remaining: 50 } }
+    : quota;
+  return {
+    ...MOCK_STATE,
+    accounts: [
+      {
+        ...first,
+        quota: variant === "full"
+          ? {
+              ...quota,
+              five_hour: { ...fiveHour, used: 0, remaining: fiveHour.limit, percent_remaining: 100 },
+              weekly: { ...weekly, used: 0, remaining: weekly.limit, percent_remaining: 100 },
+            }
+          : withTotal,
+      },
+      ...MOCK_STATE.accounts.slice(1),
+    ],
+  };
+}
+
 /** 获取面板状态（含缓存配额，断网也可立即渲染） */
 export async function getPanelState(): Promise<PanelState> {
-  if (!isTauri) return MOCK_STATE;
+  if (!isTauri) return mockPanelState();
   return invoke<PanelState>("get_panel_state");
 }
 
@@ -168,7 +235,7 @@ export async function refreshNow(): Promise<PanelState> {
   if (!isTauri) {
     // 模拟网络延迟，便于调试加载态
     await new Promise((resolve) => setTimeout(resolve, 500));
-    return MOCK_STATE;
+    return mockPanelState();
   }
   return invoke<PanelState>("refresh_now");
 }
@@ -239,9 +306,18 @@ export async function getUsageHistory(accountId: string): Promise<HistoryPoint[]
   if (!isTauri) {
     if (accountId === "mock-acc-3") return [];
     const nowSec = Math.floor(Date.now() / 1000);
+    if (new URLSearchParams(window.location.search).get("trend") === "edges") {
+      return [
+        { t: nowSec - 23 * 3600, weekly: 0, five_hour: null },
+        { t: nowSec - 22 * 3600, weekly: 12.5, five_hour: 0 },
+        { t: nowSec - 40 * 60, weekly: null, five_hour: 22 },
+        { t: nowSec - 10 * 60, weekly: 20, five_hour: 25 },
+      ];
+    }
     const points: HistoryPoint[] = [];
-    // 24 小时 × 每小时 6 个点 = 144 个间隔，含首尾共 145 个点
+    // 每十分钟一次采样，中间跳过一段以复核真实空档的显示和命中测试。
     for (let i = 0; i <= 144; i++) {
+      if (i >= 45 && i <= 85) continue;
       const ratio = i / 144;
       // 5 小时窗口 = 30 个点一个周期：周期内爬升、到顶骤降回起点（锯齿）
       const phase = (i % 30) / 30;
@@ -336,48 +412,35 @@ export async function exportUsageReport(): Promise<string> {
 
 // ============ 悬浮球（issue #58，widget.html 入口专用）============
 
-/** 浏览器 mock 的悬浮球数据：?mock=empty 无数据占位态、?mock=critical 告急态、
- *  ?mock=balance 余额类账号（DeepSeek）态、?mock=dock 贴边细条态（数据同默认态），
- *  不带参数为默认有数据态 */
-const MOCK_WIDGET_FULL: WidgetState = {
-  has_data: true,
-  account_name: "账号 1",
-  five_hour_pct: 36,
-  weekly_pct: 87,
-  center_pct: 36,
-  balance: null,
-  balance_currency: null,
-  balance_pct: null,
-};
+/** Browser-only fixtures for the widget IPC snapshot. */
 const MOCK_WIDGET_EMPTY: WidgetState = {
   has_data: false,
   account_name: "",
+  account_kind: "quota",
+  multiple_accounts: false,
+  freshness: "empty",
+  updated_at: null,
   five_hour_pct: null,
+  five_hour_reset_at: null,
   weekly_pct: null,
+  weekly_reset_at: null,
+  center_metric: null,
   center_pct: null,
+  warn_threshold_pct: 20,
   balance: null,
   balance_currency: null,
-  balance_pct: null,
+  balance_status: null,
 };
-const MOCK_WIDGET_CRITICAL: WidgetState = {
-  has_data: true,
-  account_name: "演示号",
-  five_hour_pct: 8,
-  weekly_pct: 23,
-  center_pct: 8,
-  balance: null,
-  balance_currency: null,
-  balance_pct: null,
-};
+
 const MOCK_WIDGET_BALANCE: WidgetState = {
+  ...MOCK_WIDGET_EMPTY,
   has_data: true,
-  account_name: "DeepSeek 演示",
-  five_hour_pct: null,
-  weekly_pct: null,
-  center_pct: null,
-  balance: 12.34,
+  account_name: "DeepSeek",
+  account_kind: "balance",
+  freshness: "live",
+  balance: 24.8,
   balance_currency: "CNY",
-  balance_pct: 246.8, // 12.34 / 告警线 ¥5 × 100
+  balance_status: "normal",
 };
 
 /** 浏览器 mock 的悬浮球形态参数（widget.html 目检用，生产无此参数） */
@@ -385,40 +448,143 @@ function mockWidgetVariant(): string {
   return new URLSearchParams(window.location.search).get("mock") ?? "";
 }
 
-/** 球前端首屏数据（get_widget_state） */
-export async function getWidgetState(): Promise<WidgetState> {
-  if (!isTauri) {
-    const variant = mockWidgetVariant();
-    if (variant === "empty") return { ...MOCK_WIDGET_EMPTY };
-    if (variant === "critical") return { ...MOCK_WIDGET_CRITICAL };
-    if (variant === "balance" || variant === "balancedock") return { ...MOCK_WIDGET_BALANCE };
-    return { ...MOCK_WIDGET_FULL };
+function mockWidgetOpacity(): number {
+  const value = Number(new URLSearchParams(window.location.search).get("opacity"));
+  return Number.isFinite(value) && value >= 0.3 && value <= 1 ? value : 1;
+}
+
+function mockWidgetPercent(key: string, fallback: number | null): number | null {
+  const raw = new URLSearchParams(location.search).get(key);
+  if (raw === "null") return null;
+  if (raw === null || raw.trim() === "") return fallback;
+  const value = Number(raw);
+  return Number.isFinite(value) && value >= 0 && value <= 100 ? value : fallback;
+}
+
+function mockWidgetMetric() {
+  const value = new URLSearchParams(location.search).get("center");
+  return value === "5h" ? "five_hour" : value === "7d" ? "weekly" : null;
+}
+
+function mockWidgetState(): WidgetState {
+  const variant = mockWidgetVariant();
+  if (variant === "empty") return MOCK_WIDGET_EMPTY;
+  if (variant === "loading") return { ...MOCK_WIDGET_EMPTY, freshness: "loading" };
+  if (variant === "offline-empty") return { ...MOCK_WIDGET_EMPTY, freshness: "offline" };
+  if (variant === "balance-empty") {
+    return { ...MOCK_WIDGET_EMPTY, account_name: "DeepSeek", account_kind: "balance" };
   }
+  switch (variant) {
+    case "balance":
+    case "balancedock": return MOCK_WIDGET_BALANCE;
+    case "balance-warning": return { ...MOCK_WIDGET_BALANCE, balance: 7.5, balance_status: "warning" };
+    case "balance-low": return { ...MOCK_WIDGET_BALANCE, balance: 2.5, balance_status: "critical" };
+    case "balance-zero": return { ...MOCK_WIDGET_BALANCE, balance: 0, balance_status: "critical" };
+    case "balance-unavailable": return { ...MOCK_WIDGET_BALANCE, balance_status: "unavailable" };
+    case "longbalance": return { ...MOCK_WIDGET_BALANCE, balance: 12345.67, balance_currency: "USD" };
+    case "balance-eur": return { ...MOCK_WIDGET_BALANCE, balance_currency: "EUR" };
+    case "balance-code": return { ...MOCK_WIDGET_BALANCE, balance_currency: "CAD" };
+    case "balance-extreme": return { ...MOCK_WIDGET_BALANCE, balance: -Number.MAX_VALUE, balance_currency: "CAD", balance_status: "critical" };
+  }
+
+  const params = new URLSearchParams(location.search);
+  const presets = new Map([["warning", 32], ["critical", 8], ["zero", 0], ["full", 100]]);
+  const fiveHour = mockWidgetPercent("q5", presets.get(variant) ?? 56);
+  const weekly = mockWidgetPercent("q7", variant === "full" ? 100 : 78);
+  const fixed = mockWidgetMetric();
+  const windows = [{ metric: "five_hour", pct: fiveHour }, { metric: "weekly", pct: weekly }] as const;
+  const center = windows.find((window) => window.metric === fixed && window.pct !== null)
+    ?? windows.filter((window) => window.pct !== null).sort((a, b) => (a.pct ?? 0) - (b.pct ?? 0))[0];
+  const hasResets = variant === "resets" || params.get("resets") === "1";
+  return {
+    ...MOCK_WIDGET_EMPTY,
+    account_name: variant === "long" ? "超长演示账号名称 · Kimi Code Team Workspace" : "Kimi Code",
+    multiple_accounts: variant === "long" || params.get("multi") === "1",
+    freshness: variant === "cache" ? "cached" : variant === "offline" ? "offline" : center ? "live" : "empty",
+    has_data: center !== undefined,
+    warn_threshold_pct: mockWidgetPercent("threshold", 20) || 20,
+    five_hour_pct: fiveHour,
+    weekly_pct: weekly,
+    center_metric: center?.metric ?? null,
+    center_pct: center?.pct ?? null,
+    five_hour_reset_at: variant === "expiring-reset" && fiveHour !== null ? Math.floor(Date.now() / 1000) + 3
+      : hasResets && fiveHour !== null ? Date.parse(MOCK_FIVE_HOUR_RESET) / 1000 : null,
+    weekly_reset_at: hasResets && weekly !== null ? Date.parse(MOCK_WEEKLY_RESET) / 1000 : null,
+  };
+}
+
+export async function getWidgetState(): Promise<WidgetState> {
+  if (import.meta.env.DEV && !isTauri) return mockWidgetState();
   return invoke<WidgetState>("get_widget_state");
 }
 
 /** 球前端首屏布局：当前贴边状态（null = 自由悬浮），决定渲染球还是细条 */
 export async function getWidgetLayout(): Promise<string | null> {
-  if (!isTauri) {
+  if (import.meta.env.DEV && !isTauri) {
     const variant = mockWidgetVariant();
+    const edge = new URLSearchParams(location.search).get("edge");
+    if (edge === "left" || edge === "right" || edge === "top") return edge;
+    if (variant === "top") return "top";
     return variant === "dock" || variant === "balancedock" ? "left" : null;
   }
   return invoke<string | null>("get_widget_layout");
 }
 
-/**
- * 拖拽静止 300ms 后调用：后端读窗口位置判贴边、切换球/细条形态并落盘，
- * 返回判定后的贴边状态（"left"/"right"/null），前端据此切换渲染
- */
-export async function widgetDragEnded(): Promise<string | null> {
-  if (!isTauri) return null;
-  return invoke<string | null>("widget_drag_ended");
+export function widgetStartDrag(): Promise<void> {
+  return invoke("widget_start_drag");
 }
 
-/** 细条 hover 展开/收回（后端切窗口尺寸并内移对齐贴边）；浏览器 mock 直接模拟收起结果。
- *  返回值 = 窗口最终是否收起（false = 仍在展开态：指针还在窗内，后端忽略了本次收回）。 */
+/** Native fallback for DPI transitions that interrupt WebView move notifications. */
+export function onWidgetDragReleased(cb: () => void): () => void {
+  if (!isTauri) return () => {};
+  let unlisten: (() => void) | null = null;
+  let cancelled = false;
+  listen("widget-drag-released", cb).then((fn) => {
+    if (cancelled) fn();
+    else unlisten = fn;
+  });
+  return () => {
+    cancelled = true;
+    unlisten?.();
+  };
+}
+
+export function onWidgetCursorActivity(cb: (interactive: boolean) => void): () => void {
+  if (!isTauri) return () => {};
+  let unlisten: (() => void) | null = null;
+  let cancelled = false;
+  listen<boolean>("widget-cursor-activity", (event) => cb(event.payload)).then((fn) => {
+    if (cancelled) fn();
+    else unlisten = fn;
+  });
+  return () => {
+    cancelled = true;
+    unlisten?.();
+  };
+}
+
+/** 鼠标仍按住时返回 null，由前端在下一次静止判定时复查。 */
+export function widgetDragEnded(): Promise<{ edge: string | null; expanded: boolean } | null> {
+  return invoke("widget_drag_ended");
+}
+
+export function onWidgetDragPlacement(cb: (placement: { edge: string | null; expanded: boolean }) => void): () => void {
+  if (!isTauri) return () => {};
+  let unlisten: (() => void) | null = null;
+  let cancelled = false;
+  listen<{ edge: string | null; expanded: boolean }>("widget-drag-placement", (event) => cb(event.payload)).then((fn) => {
+    if (cancelled) fn();
+    else unlisten = fn;
+  });
+  return () => {
+    cancelled = true;
+    unlisten?.();
+  };
+}
+
+/** 返回实际展开态。原生端在变更窗口前复查光标和鼠标主键。 */
 export async function widgetSetExpanded(expanded: boolean): Promise<boolean> {
-  if (!isTauri) return !expanded;
+  if (!isTauri) return expanded;
   return invoke<boolean>("widget_set_expanded", { expanded });
 }
 
@@ -431,29 +597,16 @@ export function openMainPanel(): void {
   invoke("open_main_panel").catch(() => {});
 }
 
-/**
- * 订阅后端推送的悬浮球数据更新（widget-updated 事件，配额刷新/账号变更后广播）。
- * 返回反注册函数，供组件卸载时调用。
- */
-export function onWidgetUpdated(cb: (state: WidgetState) => void): () => void {
-  if (!isTauri) {
-    // 浏览器 mock 没有后端推送，返回空的反注册函数
-    return () => {};
-  }
-  let unlisten: (() => void) | null = null;
-  // 与 onQuotaUpdated 相同的兜底：注册完成前卸载也能正确反注册
-  let cancelled = false;
-  listen<WidgetState>("widget-updated", (event) => cb(event.payload)).then((fn) => {
-    if (cancelled) fn();
-    else unlisten = fn;
-  });
-  return () => {
-    cancelled = true;
-    unlisten?.();
-  };
+/** Resolve after the listener is registered so the initial read cannot miss a broadcast. */
+export async function onWidgetUpdated(cb: (state: WidgetState) => void): Promise<() => void> {
+  if (!isTauri) return () => {};
+  return listen<WidgetState>("widget-updated", (event) => cb(event.payload));
 }
 
 // ============ 第 5 步：设置与凭证 ============
+
+const mockLanguage = new URLSearchParams(location.search).get("lang");
+const mockTheme = new URLSearchParams(location.search).get("theme");
 
 /** 浏览器 mock 的可变"数据库"：让设置页在纯浏览器下也能走完整交互 */
 const mockDb = {
@@ -461,22 +614,24 @@ const mockDb = {
     refresh_interval_min: 5,
     adaptive_refresh: true,
     low_warn_enabled: true,
-    warn_threshold_pct: 20,
+    warn_threshold_pct: import.meta.env.DEV && !isTauri ? mockWidgetPercent("threshold", 20) ?? 20 : 20,
     deepseek_warn_threshold: 5,
     autostart: false,
-    minimal_mode: false,
-    statusline_enabled: false,
+    minimal_mode: !isTauri && new URLSearchParams(location.search).get("minimal") === "1",
     hotkey: null,
-    language: "system",
-    theme: "system",
+    language: !isTauri && (mockLanguage === "en" || mockLanguage === "zh") ? mockLanguage : "system",
+    theme: !isTauri && (mockTheme === "dark" || mockTheme === "light") ? mockTheme : "system",
     background_image: null,
-    background_preset: null,
+    background_preset: !isTauri && BACKGROUND_PRESETS.includes(new URLSearchParams(location.search).get("bg") ?? "")
+      ? new URLSearchParams(location.search).get("bg")
+      : null,
     extra_scan_dirs: [],
     // 悬浮球（浏览器 mock 默认关；widget.html 页面 mock 不走这里）
     widget_enabled: false,
+    widget_mode: import.meta.env.DEV && !isTauri && (mockWidgetVariant() === "bar" || new URLSearchParams(window.location.search).get("mode") === "bar") ? "bar" : "ball",
     widget_auto_hide: true,
-    widget_opacity: 1,
-    widget_center_metric: null,
+    widget_opacity: import.meta.env.DEV && !isTauri ? mockWidgetOpacity() : 1,
+    widget_center_metric: import.meta.env.DEV && !isTauri ? mockWidgetMetric() : null,
     widget_account_id: null,
   } as AppSettings,
   // 账号列表（顺序 = 面板页顺序）；初始与面板 mock 一致
@@ -546,6 +701,7 @@ export async function getSettings(): Promise<AppSettings> {
 /** 保存应用设置（整体替换，含登录方式与通用项） */
 export async function saveSettings(settings: AppSettings): Promise<void> {
   if (!isTauri) {
+    await new Promise((resolve) => setTimeout(resolve, 300));
     mockDb.settings = { ...settings };
     return;
   }
@@ -597,7 +753,7 @@ export async function clearBackgroundImage(): Promise<void> {
 }
 
 /**
- * 选择预设背景（id 限 night / aurora / violet / ember；null = 取消预设，切回自定义图/无背景）。
+ * 选择预设背景（null = 取消预设，切回自定义图/无背景）。
  * 不影响已上传的图片文件，失败抛中文错误原样透传
  */
 export async function setBackgroundPreset(preset: string | null): Promise<void> {
@@ -606,6 +762,17 @@ export async function setBackgroundPreset(preset: string | null): Promise<void> 
     return;
   }
   return invoke<void>("set_background_preset", { preset });
+}
+
+/** 原生材质按调用顺序应用，避免旧的主题或背景请求最后到达。 */
+let pendingPanelGlass = Promise.resolve(false);
+
+export function setPanelGlass(enabled: boolean, dark: boolean): Promise<boolean> {
+  if (!isTauri) return Promise.resolve(false);
+  pendingPanelGlass = pendingPanelGlass
+    .then(() => invoke<boolean>("set_panel_glass", { enabled, dark }))
+    .catch(() => false);
+  return pendingPanelGlass;
 }
 
 /**

@@ -22,22 +22,28 @@ export function HeroPair({ weekly, fiveHour }: HeroPairProps) {
   );
 }
 
-/** 单个窗口的 hero 卡：等宽大号已用百分比 + 进度条 + 剩余量/重置倒计时两行小字。
+/** 单个窗口的 hero 卡：剩余百分比为主读数，已用百分比与条形共用同一整数口径。
  *  告警判定与 UsageCard 一致：剩余低于 20% 数字与进度条整体标红。 */
 function HeroCard({ title, detail }: { title: string; detail: QuotaDetail }) {
   const { t } = useTranslation();
   const low = detail.percent_remaining < 20;
   const pctRemaining = Math.min(100, Math.max(0, detail.percent_remaining));
-  const pctUsed = 100 - pctRemaining;
+  const roundedRemaining = Math.round(pctRemaining);
+  const roundedUsed = 100 - roundedRemaining;
   return (
     <div className={`pcard hero-card${low ? " low" : ""}`}>
       <div className="hero-title">{title}</div>
-      <div className="hero-pct">{Math.round(pctUsed)}%</div>
-      <div className="progress hero-progress">
-        <div className="progress-fill" style={{ width: `${pctUsed}%` }} />
+      <div className="hero-pct">
+        {roundedRemaining}%<span className="hero-pct-label">{t("widget.remaining")}</span>
+      </div>
+      <div className="progress hero-progress" aria-label={t("overview.usedPct", { pct: roundedUsed })}>
+        <div className="progress-fill" style={{ width: `${roundedUsed}%` }} />
       </div>
       <div className="hero-foot">
-        <span>{t("usage.remaining", { remaining: detail.remaining, limit: detail.limit })}</span>
+        <span className="hero-meta">
+          <span>{t("usage.remaining", { remaining: detail.remaining, limit: detail.limit })}</span>
+          <span>{t("overview.usedPct", { pct: roundedUsed })}</span>
+        </span>
         <span>{resetTimeText(detail.reset_time)}</span>
       </div>
     </div>

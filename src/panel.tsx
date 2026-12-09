@@ -7,7 +7,7 @@ import i18n, { resolveLang } from "./i18n";
 import { useTheme } from "./theme";
 import type { AccountPanel, HistoryPoint, LocalUsageStats, PanelState, QuotaDetail, UpdateInfo } from "./types";
 import { convertFileSrc } from "@tauri-apps/api/core";
-import { checkUpdate, getLocalUsage, getPanelState, getSettings, getUsageHistory, isTauri, refreshNow, openSettings, openExternalUrl, onQuotaUpdated, onSettingsChanged, onUpdateInfo, setPanelContentHeight } from "./ipc";
+import { BACKGROUND_PRESETS, checkUpdate, getLocalUsage, getPanelState, getSettings, getUsageHistory, isTauri, refreshNow, openSettings, openExternalUrl, onQuotaUpdated, onSettingsChanged, onUpdateInfo, setPanelContentHeight, setPanelGlass } from "./ipc";
 import { UsageCard, resetTimeText } from "./components/UsageCard";
 import { HeroPair } from "./components/HeroPair";
 import { MonthlyCard } from "./components/MonthlyCard";
@@ -17,7 +17,7 @@ import { MembershipCard } from "./components/MembershipCard";
 import { BoosterCard } from "./components/BoosterCard";
 import { ErrorBanner } from "./components/ErrorBanner";
 import { EmptyState } from "./components/EmptyState";
-import { DeepSeekBalanceCard, formatMoney } from "./components/DeepSeekBalanceCard";
+import { DeepSeekBalanceCard, formatMoney, validCnyAmount } from "./components/DeepSeekBalanceCard";
 import { Tuanzi } from "./components/Tuanzi";
 
 /** epoch 秒 → 本地时间 HH:mm:ss */
@@ -26,9 +26,6 @@ function formatFetchedAt(epochSec: number): string {
   const pad = (n: number) => String(n).padStart(2, "0");
   return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 }
-
-/** 预设背景白名单（与后端 background.rs PRESETS / styles.css .bg-<id> 渐变一致；非法 id 按无背景处理） */
-const BG_PRESETS = ["night", "aurora", "violet", "ember"];
 
 /** 拖拽 commit 阈值（px）：越过才捕获指针并 1:1 跟手，之前放行页内点击 */
 const DRAG_COMMIT_PX = 10;
@@ -214,7 +211,7 @@ function AccountPage({
         ) : (
           <>
             {panel.error !== null && <ErrorBanner error={panel.error} onRetry={onRetry} />}
-            {balance !== null && !balance.is_available && (
+            {balance !== null && balance.availability_reported === true && !balance.is_available && (
               <div className="error-banner">
                 <span className="error-text">{t("deepseek.unavailableBanner")}</span>
               </div>
@@ -277,15 +274,16 @@ function AccountPage({
   );
 }
 
-/** 总览状态灯三态：绿=有数据且未越阈；红=后端 low_warning（DeepSeek 的 is_available=false
- *  后端已并入，前端不重算阈值；拉取失败恒不为红）；灰=未配置/加载中/无缓存失败 */
-type OvDotState = "ok" | "low" | "none";
+/** 总览状态灯：琥珀=有缓存但本轮失败；绿=有数据且未越阈；红=后端 low_warning；
+ *  灰=未配置/加载中/无缓存失败。告警仍完全由后端 low_warning 决定。 */
+type OvDotState = "ok" | "low" | "cached" | "none";
 
 function ovDotState(panel: AccountPanel): OvDotState {
   if (!panel.credential) return "none";
   const hasData =
     panel.account.provider === "deepseek" ? (panel.deepseek_balance ?? null) !== null : panel.quota !== null;
   if (!hasData) return "none";
+  if (panel.error !== null) return "cached";
   return panel.low_warning ? "low" : "ok";
 }
 
@@ -327,7 +325,9 @@ function OverviewRow({
   const hasData = isDeepSeek ? balance !== null : quota !== null;
   const dot = ovDotState(panel);
   const dotTitle =
-    dot === "low" ? t("overview.dotLow") : dot === "ok" ? t("overview.dotOk") : t("overview.dotNone");
+    dot === "low" ? t("overview.dotLow")
+      : dot === "cached" ? t("overview.dotCached")
+        : dot === "ok" ? t("overview.dotOk") : t("overview.dotNone");
 
   let body: React.ReactNode;
   if (!panel.credential) {
@@ -341,17 +341,18 @@ function OverviewRow({
     // 无缓存又拉取失败：只显示失败提示（完整错误，小字红）
     body = <p className="ov-error">{panel.error}</p>;
   } else if (isDeepSeek && balance !== null) {
+    const amount = validCnyAmount(balance);
     body = (
       <div className="ov-balance">
-        <span className="ov-balance-num">{formatMoney(balance.currency, balance.total_balance)}</span>
-        <span className="ov-balance-currency">{balance.currency}</span>
+        <span className="ov-balance-num">{amount === null ? t("deepseek.cnyUnknown") : formatMoney("CNY", amount)}</span>
+        <span className="ov-balance-currency">CNY</span>
         <span className="ov-balance-status">
-          {balance.is_available ? t("deepseek.statusOk") : t("deepseek.statusUnavailable")}
+          {balance.availability_reported !== true ? t("deepseek.statusUnknown") : balance.is_available ? t("deepseek.statusOk") : t("deepseek.statusUnavailable")}
         </span>
       </div>
     );
   } else if (quota !== null) {
-    // Kimi/GLM：5 小时 / 7 天各两行——「标签 + 重置时间 + 剩 XX%」一行，迷你进度条一行
+    // 各额度窗口独占一行，进度条以已用量填充。
     const windows: Array<{ label: string; detail: QuotaDetail }> = [];
     if (quota.five_hour) windows.push({ label: t("overview.fiveHour"), detail: quota.five_hour });
     if (quota.weekly) windows.push({ label: t("overview.weekly"), detail: quota.weekly });
@@ -359,16 +360,19 @@ function OverviewRow({
       <div className="ov-windows">
         {windows.map(({ label, detail }) => {
           const pctRemaining = Math.min(100, Math.max(0, detail.percent_remaining));
-          const pctUsed = 100 - pctRemaining;
+          const roundedRemaining = Math.round(pctRemaining);
+          const roundedUsed = 100 - roundedRemaining;
+          const reset = resetTimeText(detail.reset_time);
+          const used = t("overview.usedPct", { pct: roundedUsed });
           return (
             <div key={label} className="ov-window">
               <div className="ov-window-head">
                 <span className="ov-window-label">{label}</span>
-                <span className="ov-window-reset">{resetTimeText(detail.reset_time)}</span>
-                <span className="ov-left-pct">{t("overview.leftPct", { pct: Math.round(pctRemaining) })}</span>
+                <span className="ov-window-reset" title={reset}>{reset}</span>
+                <span className="ov-left-pct">{t("overview.leftPct", { pct: roundedRemaining })}</span>
               </div>
-              <div className="progress ov-progress">
-                <div className="progress-fill" style={{ width: `${pctUsed}%` }} />
+              <div className="progress ov-progress" role="img" aria-label={used} title={used}>
+                <div className="progress-fill" style={{ width: `${roundedUsed}%` }} />
               </div>
             </div>
           );
@@ -389,9 +393,9 @@ function OverviewRow({
         </span>
       </span>
       {body}
-      {/* 有缓存数据但本次刷新失败：数据照显示，另加一行小字失败提示（仅额度视图，消耗视图不依赖配额接口） */}
+      {/* 有缓存数据但本次刷新失败：数据照显示，用琥珀色明确区分于正常与低额。 */}
       {seg === "quota" && hasData && panel.error !== null && (
-        <p className="ov-error">{t("overview.refreshFailed")}</p>
+        <p className="ov-cache" role="status">{t("overview.refreshFailed")}</p>
       )}
     </button>
   );
@@ -416,7 +420,9 @@ function OverviewMiniCard({
   const hasData = isDeepSeek ? balance !== null : quota !== null;
   const dot = ovDotState(panel);
   const dotTitle =
-    dot === "low" ? t("overview.dotLow") : dot === "ok" ? t("overview.dotOk") : t("overview.dotNone");
+    dot === "low" ? t("overview.dotLow")
+      : dot === "cached" ? t("overview.dotCached")
+        : dot === "ok" ? t("overview.dotOk") : t("overview.dotNone");
 
   let body: React.ReactNode;
   if (!panel.credential) {
@@ -440,7 +446,8 @@ function OverviewMiniCard({
   } else if (!hasData) {
     body = <p className="ov-error">{panel.error}</p>;
   } else if (isDeepSeek && balance !== null) {
-    body = <p className="ov-mini-money">{formatMoney(balance.currency, balance.total_balance)}</p>;
+    const amount = validCnyAmount(balance);
+    body = <p className="ov-mini-money">{amount === null ? t("deepseek.cnyUnknown") : formatMoney("CNY", amount)}</p>;
   } else if (quota !== null) {
     // 极简小卡显示剩余百分比（不显示具体额度，跨 provider 口径一致可比）；
     // 标签定宽，「剩 XX%」上下行左缘对齐
@@ -574,6 +581,35 @@ function PanelApp() {
   const [localUsageMap, setLocalUsageMap] = useState<Record<string, LocalUsageStats>>({});
   // 预设背景 id（纯 CSS 渐变 class）；null = 未选预设
   const [bgPreset, setBgPreset] = useState<string | null>(null);
+  const [glassReady, setGlassReady] = useState(false);
+  const glassRequested = useRef(false);
+  const glassSelected = bgPreset === "glass";
+  useEffect(() => {
+    if (!glassSelected) {
+      if (glassRequested.current) {
+        glassRequested.current = false;
+        setGlassReady(false);
+        void setPanelGlass(false, false);
+      }
+      return;
+    }
+
+    glassRequested.current = true;
+    let active = true;
+    const root = document.documentElement;
+    const updateGlass = () => {
+      void setPanelGlass(true, root.dataset.theme === "dark").then((ready) => {
+        if (active) setGlassReady(ready);
+      });
+    };
+    const observer = new MutationObserver(updateGlass);
+    observer.observe(root, { attributes: true, attributeFilter: ["data-theme"] });
+    updateGlass();
+    return () => {
+      active = false;
+      observer.disconnect();
+    };
+  }, [glassSelected]);
   // 极简模式（settings-changed 即时切换）：只显示 7 天 / 5 小时额度条
   const [minimal, setMinimal] = useState(false);
   // 自定义背景图（kimibg:// 协议 URL）；null = 无图
@@ -894,9 +930,9 @@ function PanelApp() {
     animateTo(targetPage * width, v, Math.abs(v) > FLICK_VELOCITY ? SPRING_DAMPING_FLICK : SPRING_DAMPING_DEFAULT);
   }, [animateTo, jumpWithFade, pageWidth, preGrowFor, reducedMotion]);
 
-  /** 按设置同步背景：预设（白名单校验，纯 CSS class）+ 自定义图（协议 URL，加版本 query 强制重拉） */
+  /** 按设置同步预设和自定义图（协议 URL 加版本 query 强制重拉）。 */
   const syncBackground = useCallback((preset: string | null | undefined, filename: string | null | undefined) => {
-    const p = preset && BG_PRESETS.includes(preset) ? preset : null;
+    const p = preset && BACKGROUND_PRESETS.includes(preset) ? preset : null;
     const name = filename ?? null;
     if (p === bgRef.current.preset && name === bgRef.current.image) return;
     bgRef.current = { preset: p, image: name };
@@ -911,20 +947,27 @@ function PanelApp() {
 
   // 语言：挂载时读设置应用一次，之后跟随 settings-changed 广播即时切换
   useEffect(() => {
+    let initialSettingsCurrent = true;
+    const applySettings = (s: Awaited<ReturnType<typeof getSettings>>) => {
+      void i18n.changeLanguage(resolveLang(s.language));
+      syncBackground(s.background_preset, s.background_image);
+      setMinimal(s.minimal_mode);
+    };
     getSettings()
       .then((s) => {
-        void i18n.changeLanguage(resolveLang(s.language));
-        syncBackground(s.background_preset, s.background_image);
-        setMinimal(s.minimal_mode);
+        if (initialSettingsCurrent) applySettings(s);
       })
       .catch(() => {
         // 设置读取失败保持系统语言，不影响面板功能
       });
-    return onSettingsChanged((s) => {
-      void i18n.changeLanguage(resolveLang(s.language));
-      syncBackground(s.background_preset, s.background_image);
-      setMinimal(s.minimal_mode);
+    const unlisten = onSettingsChanged((s) => {
+      initialSettingsCurrent = false;
+      applySettings(s);
     });
+    return () => {
+      initialSettingsCurrent = false;
+      unlisten();
+    };
   }, [syncBackground]);
 
   /** 拉取某账号的历史采样（失败静默，保留旧曲线）；返回 Promise 供首屏预热等待齐套 */
@@ -1115,12 +1158,14 @@ function PanelApp() {
     }
   }, [page, accounts, localUsageMap, fetchLocalUsage]);
 
-  // 背景：预设为纯 CSS 渐变 class（底色干净，不压遮罩）；自定义图压固定浓度遮罩。预设优先于图片
+  // 预设优先于自定义图片。磨砂玻璃确认原生支持后才让窗口底色透出。
   const bgStyle =
     bgPreset === null && bgImage !== null
       ? { backgroundImage: `linear-gradient(var(--bg-scrim), var(--bg-scrim)), url("${bgImage}")` }
       : undefined;
-  const panelCls = `panel${bgPreset !== null || bgImage !== null ? " has-bg" : ""}${bgPreset !== null ? ` bg-${bgPreset}` : ""}`;
+  const panelCls = glassSelected
+    ? `panel bg-glass${glassReady ? " bg-glass-native" : ""}`
+    : `panel${bgPreset !== null || bgImage !== null ? " has-bg" : ""}${bgPreset !== null ? ` bg-${bgPreset}` : ""}`;
 
   // 首屏：状态未返回 → 居中加载动画
   if (state === null) {
@@ -1198,6 +1243,7 @@ function PanelApp() {
           className={`dot dot-ov${page === 0 ? " active" : ""}`}
           title={t("overview.title")}
           aria-label={t("overview.title")}
+          aria-current={page === 0 ? "page" : undefined}
           onClick={() => goTo(0)}
         />
         {accounts.map((a, i) => (
@@ -1207,6 +1253,7 @@ function PanelApp() {
             className={`dot${i + 1 === page ? " active" : ""}${a.low_warning ? " low" : ""}`}
             title={a.account.name}
             aria-label={a.account.name}
+            aria-current={page === i + 1 ? "page" : undefined}
             onClick={() => goTo(i + 1)}
           />
         ))}
@@ -1222,17 +1269,14 @@ function PanelApp() {
       </nav>
 
       <div className="footer">
-        {/* 底栏团子（矢量 SVG，复刻上游 AnimatedKimiCodeLogo）：外包 button 承载「点按回总览」，
-            视觉零变化（壳样式去默认边框/底色）；总览页不可点（处理器直接 return，不置灰、无 pointer） */}
+        {/* 团子在详情页返回总览；总览页禁用，避免把当前页装饰读成可用操作。 */}
         <button
           type="button"
           className={`mascot-btn${page !== 0 ? " clickable" : ""}`}
           title={t("panel.backToOverview")}
           aria-label={t("panel.backToOverview")}
-          onClick={() => {
-            if (page === 0) return;
-            goTo(0);
-          }}
+          disabled={page === 0}
+          onClick={() => goTo(0)}
         >
           <Tuanzi className="mascot" />
         </button>

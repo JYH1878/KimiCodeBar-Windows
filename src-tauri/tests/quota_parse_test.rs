@@ -215,6 +215,36 @@ fn proto3_omitted_sections_default_gracefully() {
 }
 
 #[test]
+fn empty_or_missing_details_are_unknown_not_zero() {
+    let empty_weekly = parse_usage(r#"{"usage":{}}"#).unwrap();
+    assert!(empty_weekly.weekly.is_none());
+    assert!(!needs_low_warning(&empty_weekly, 20.0));
+
+    let missing_five_hour = parse_usage(r#"{"limits":[{"window":{"duration":300}}]}"#).unwrap();
+    assert!(missing_five_hour.five_hour.is_none());
+    assert!(!needs_low_warning(&missing_five_hour, 20.0));
+}
+
+#[test]
+fn explicit_exhaustion_and_real_full_quota_remain_authoritative() {
+    let exhausted = parse_usage(
+        r#"{"usage":{"limit":"100","used":"100","remaining":"0"},"limits":[{"window":{"duration":300},"detail":{"limit":"50","used":"50","remaining":"0"}}]}"#,
+    )
+    .unwrap();
+    assert_eq!(exhausted.weekly.as_ref().unwrap().percent_remaining, 0.0);
+    assert_eq!(exhausted.five_hour.as_ref().unwrap().percent_remaining, 0.0);
+    assert!(needs_low_warning(&exhausted, 20.0));
+
+    let full = parse_usage(
+        r#"{"usage":{"limit":"100","used":"0","remaining":"100"},"limits":[{"window":{"duration":300},"detail":{"limit":"50","used":"0","remaining":"50"}}]}"#,
+    )
+    .unwrap();
+    assert_eq!(full.weekly.as_ref().unwrap().percent_remaining, 100.0);
+    assert_eq!(full.five_hour.as_ref().unwrap().percent_remaining, 100.0);
+    assert!(!needs_low_warning(&full, 20.0));
+}
+
+#[test]
 fn no_booster_wallet_yields_none() {
     let q = parse_usage(&fixture("no_booster_wallet.json")).unwrap();
     assert!(q.booster.is_none());
