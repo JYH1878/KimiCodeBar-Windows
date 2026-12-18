@@ -4,10 +4,8 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use super::{OpenCodeDbState, UsageEvent};
-
-/// 水位回看的重叠窗：消息可能乱序落库/在写入事务里迟到，回看 5 分钟 + id 去重兜底
-const OVERLAP_MS: i64 = 5 * 60 * 1000;
+use super::state::OpenCodeDbState;
+use super::{HarnessCounts, UsageEvent};
 
 /// providerID → key 快照：候选配置目录逐个读，同 id 先到的来源优先。
 /// - `auth.json`：`{"<providerID>": {"type":"api","key":"..."}}`，仅认 type=="api"
@@ -61,110 +59,455 @@ pub(super) fn provider_keys(config_dirs: &[PathBuf]) -> HashMap<String, String> 
     map
 }
 
-/// 扫单个 opencode.db（只读打开 + PRAGMA query_only=ON 双保险）：
-/// 查 `message` 表 `time_created >= 水位 - 5min`（升序），只计
-/// `data.role=="assistant"` 且有 `time.completed` 的行；tokens =
-/// `tokens.input+output+reasoning+cache.read+cache.write`；时间 = `time_created`
-/// 列（epoch 毫秒）；模型 = `data.modelID`（缺省 unknown）。
-/// 已计 id 进去重集（水位重叠窗内重复行不双计），水位推到本批最大 time_created。
-/// 任何失败（表不存在/库损坏/占用）容忍为空——下次扫描重试
+/// 单库扫描的行分类计数（按消息行计）
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) struct DbCounts {
+    /// 回看的消息行数
+    pub failed: bool,
+    pub rows: u64,
+    /// 非 assistant 消息
+    pub non_assistant: u64,
+    /// assistant 但尚未完成（写入中）
+    pub in_progress: u64,
+    /// 已计过的消息 id（跨库副本）
+    pub duplicates: u64,
+    /// data 不是合法 JSON（字段损坏）
+    pub unrecognized: u64,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(super) struct Observation {
+    pub time: i64,
+    signature: String,
+}
+
+pub(super) struct MessageChange {
+    pub id: String,
+    pub event: UsageEvent,
+    pub provider: Option<String>,
+    pub signature: String,
+    pub previous: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(super) struct BookedMessage {
+    pub provider: Option<String>,
+    pub bucket: String,
+}
+
+/// Aggregate a distinct projection once even when several databases
+/// carry it. Each database remains independently revisable.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(super) struct Copies {
+    pub event: UsageEvent,
+    accounts: HashMap<String, usize>,
+}
+
+impl Copies {
+    fn bucket(&self) -> &str {
+        if self.accounts.len() == 1 {
+            self.accounts.keys().next().unwrap()
+        } else {
+            super::UNASSIGNED_BUCKET
+        }
+    }
+}
+
+type Contribution = Option<(String, UsageEvent)>;
+
+#[derive(Default)]
+pub(super) struct Revisions {
+    before: HashMap<String, Contribution>,
+}
+
+impl Revisions {
+    fn snapshot(&mut self, groups: &HashMap<String, Copies>, key: &str) {
+        if !self.before.contains_key(key) {
+            self.before.insert(
+                key.to_owned(),
+                groups
+                    .get(key)
+                    .map(|g| (g.bucket().to_owned(), g.event.clone())),
+            );
+        }
+    }
+
+    pub fn add(
+        &mut self,
+        groups: &mut HashMap<String, Copies>,
+        key: String,
+        bucket: String,
+        event: UsageEvent,
+    ) {
+        self.snapshot(groups, &key);
+        *groups
+            .entry(key)
+            .or_insert_with(|| Copies {
+                event,
+                accounts: HashMap::new(),
+            })
+            .accounts
+            .entry(bucket)
+            .or_default() += 1;
+    }
+
+    pub fn remove(&mut self, groups: &mut HashMap<String, Copies>, key: &str, bucket: &str) {
+        self.snapshot(groups, key);
+        if let Some(group) = groups.get_mut(key) {
+            if let Some(copies) = group.accounts.get_mut(bucket) {
+                *copies -= 1;
+                if *copies == 0 {
+                    group.accounts.remove(bucket);
+                }
+            }
+            if group.accounts.is_empty() {
+                groups.remove(key);
+            }
+        }
+    }
+
+    pub fn changed_keys(&self) -> impl Iterator<Item = &String> {
+        self.before.keys()
+    }
+
+    pub fn settle(
+        self,
+        groups: &HashMap<String, Copies>,
+    ) -> impl Iterator<Item = (Contribution, Contribution)> + '_ {
+        self.before.into_iter().filter_map(move |(key, before)| {
+            let after = groups.get(&key);
+            if before.as_ref().map(|(bucket, _)| bucket.as_str()) == after.map(Copies::bucket) {
+                return None;
+            }
+            Some((
+                before,
+                after.map(|g| (g.bucket().to_owned(), g.event.clone())),
+            ))
+        })
+    }
+}
+
+impl DbCounts {
+    /// 并入 harness 行分类计数
+    pub(super) fn fold_into(self, counts: &mut HarnessCounts) {
+        counts.lines.non_usage += self.non_assistant + self.in_progress;
+        counts.lines.duplicates += self.duplicates;
+        counts.lines.unrecognized += self.unrecognized;
+    }
+}
+
+/// 扫描入口（测试专用：既有签名，只要事件）
+#[cfg(test)]
 pub(super) fn scan_db(
     db_path: &Path,
     state: &mut OpenCodeDbState,
 ) -> Vec<(UsageEvent, Option<String>)> {
+    let bucket = super::UNASSIGNED_BUCKET;
+    let mut revisions = Revisions::default();
+    let mut events = Vec::new();
+    for change in scan_db_counted(db_path, state).0 {
+        if let Some(old) = change.previous {
+            revisions.remove(&mut state.test_copies, &old, bucket);
+        }
+        events.push((change.event.clone(), change.provider));
+        revisions.add(
+            &mut state.test_copies,
+            change.signature,
+            bucket.into(),
+            change.event,
+        );
+    }
+    // Each database message has a distinct signature in this single-db test entry point.
+    events
+}
+
+fn message_tokens(value: &serde_json::Value) -> Option<u64> {
+    let t = value.as_object()?;
+    if !t.contains_key("input") && !t.contains_key("output") {
+        return None;
+    }
+    if t.get("cache").is_some_and(|v| !v.is_object()) {
+        return None;
+    }
+    let mut sum = 0u64;
+    for field in [
+        t.get("input"),
+        t.get("output"),
+        t.get("reasoning"),
+        value["cache"].get("read"),
+        value["cache"].get("write"),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        sum = sum.checked_add(field.as_u64()?)?;
+    }
+    Some(sum)
+}
+
+#[cfg(test)]
+pub(super) fn scan_db_counted(
+    db_path: &Path,
+    state: &mut OpenCodeDbState,
+) -> (Vec<MessageChange>, DbCounts) {
+    scan_db_with_evidence(db_path, state, |_| None)
+}
+
+/// 扫单个 opencode.db（只读打开 + PRAGMA query_only=ON 双保险），带行分类计数：
+/// 查 `message` 表新增行和未完成行（升序），只计
+/// `data.role=="assistant"` 且有 `time.completed` 的行；tokens =
+/// `tokens.input+output+reasoning+cache.read+cache.write`；时间 = `time_created`
+/// 列（epoch 毫秒）；模型 = `data.modelID`（缺省 unknown）。
+/// 已计 id 进去重集（跨库副本不双计），水位推到本批最大 time_created。
+/// 任何失败（表不存在/库损坏/占用）报告读取失败——下次扫描重试。
+/// 行分类：非 assistant / 未完成 / 已计 → 普通非用量或重复；data 不是合法 JSON → 未识别
+pub(super) fn scan_db_with_evidence(
+    db_path: &Path,
+    state: &mut OpenCodeDbState,
+    restore: impl Fn(&str) -> Option<(Observation, BookedMessage)>,
+) -> (Vec<MessageChange>, DbCounts) {
     let mut out = Vec::new();
+    let mut counts = DbCounts {
+        failed: true,
+        ..Default::default()
+    };
     let Ok(conn) =
         rusqlite::Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
     else {
-        return out;
+        return (out, counts);
     };
-    let _ = conn.execute_batch("PRAGMA query_only = ON;");
-    let Ok(mut stmt) =
-        conn.prepare("SELECT id, time_created, data FROM message WHERE time_created >= ?1 ORDER BY time_created ASC, id ASC")
-    else {
-        return out;
+    // One read snapshot for the cursor check and both indexed lookups.
+    if conn
+        .execute_batch("PRAGMA query_only = ON; BEGIN;")
+        .is_err()
+    {
+        return (out, counts);
+    }
+    let file = super::tail::open_ident(db_path).and_then(|(id, _)| id.strong());
+    let mut high = if file == state.file { state.rowid } else { 0 };
+    let mut anchor = (high > 0).then(|| state.anchor.clone()).flatten();
+    if let Some(id) = &anchor {
+        let valid = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM message WHERE rowid=?1 AND id=?2)",
+            rusqlite::params![high, id],
+            |r| r.get::<_, bool>(0),
+        );
+        match valid {
+            Ok(true) => {}
+            Ok(false) => {
+                high = 0;
+                anchor = None;
+            }
+            Err(_) => return (out, counts),
+        }
+    }
+    let session = if conn
+        .column_exists(None, "message", "session_id")
+        .unwrap_or(false)
+    {
+        "session_id"
+    } else {
+        "NULL"
     };
-    let since = state.watermark_ms.saturating_sub(OVERLAP_MS);
-    let Ok(rows) = stmt.query_map([since], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, i64>(1)?,
-            row.get::<_, String>(2)?,
-        ))
-    }) else {
-        return out;
+    let parent = if session == "session_id"
+        && conn
+            .column_exists(None, "session", "parent_id")
+            .unwrap_or(false)
+    {
+        "(SELECT s.parent_id FROM session s WHERE s.id=message.session_id)"
+    } else {
+        "NULL"
+    };
+    let previous_high = high;
+    let split = high.saturating_sub(128).max(0);
+    let start = state.sweep.clamp(0, split);
+    let end = start.saturating_add(512).min(split);
+    let revisit = (start + 1..=end)
+        .chain(split + 1..=high)
+        .collect::<Vec<_>>();
+    let Ok(mut stmt) = conn.prepare(&format!(
+        "SELECT id, time_created, data, rowid,{session},{parent} FROM message
+         WHERE rowid > ?1
+         UNION ALL SELECT id, time_created, data, rowid,{session},{parent} FROM message
+         WHERE rowid<=?1 AND rowid IN (
+             SELECT rowid FROM message WHERE id IN (SELECT value FROM json_each(?2))
+             UNION SELECT value FROM json_each(?3)
+         )
+         ORDER BY time_created ASC, id ASC"
+    )) else {
+        return (out, counts);
+    };
+    let Ok(rows) = stmt.query_map(
+        rusqlite::params![
+            high,
+            serde_json::to_string(&state.pending.keys().collect::<Vec<_>>()).unwrap(),
+            serde_json::to_string(&revisit).unwrap()
+        ],
+        |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, Option<String>>(5)?,
+            ))
+        },
+    ) else {
+        return (out, counts);
     };
 
     let mut watermark = state.watermark_ms;
-    for row in rows.flatten() {
-        let (id, time_created, data) = row;
+    let mut observations = std::collections::HashMap::new();
+
+    for row in rows {
+        let Ok((id, time_created, data, rowid, session, parent)) = row else {
+            return (out, counts);
+        };
+        if rowid > high {
+            high = rowid;
+            anchor = Some(id.clone());
+        }
+        let pending = state.pending.remove(&id).is_some();
+        let observed_id = super::history::fingerprint(&id);
+        let mut restored = false;
+        if !state.observations.contains_key(&observed_id) {
+            if let Some((observed, booked)) = restore(&observed_id) {
+                state.observations.insert(observed_id.clone(), observed);
+                state.booked.insert(observed_id.clone(), booked);
+                restored = true;
+            }
+        }
+        let previous = (previous_high > 0 || restored)
+            .then(|| state.observations.get(&observed_id))
+            .flatten()
+            .filter(|old| old.time == time_created);
+        if rowid <= previous_high && previous.is_none() && !pending {
+            continue;
+        }
+        counts.rows += 1;
         if time_created > watermark {
             watermark = time_created;
         }
         let Ok(value) = serde_json::from_str::<serde_json::Value>(&data) else {
+            state.pending.insert(id, time_created);
+            counts.unrecognized += 1;
             continue;
         };
-        if value.get("role").and_then(|v| v.as_str()) != Some("assistant") {
+        match value.get("role").and_then(|v| v.as_str()) {
+            Some("assistant") => {}
+            Some("user" | "system" | "tool") => {
+                counts.non_assistant += 1;
+                continue;
+            }
+            _ => {
+                state.pending.insert(id, time_created);
+                counts.unrecognized += 1;
+                continue;
+            }
+        }
+        // 只有完成的消息才计（time.completed 存在且 > 0）；未完成 = 写入中
+        if value["time"]
+            .get("completed")
+            .is_some_and(|v| !v.is_null() && !v.is_number())
+        {
+            state.pending.insert(id, time_created);
+            counts.unrecognized += 1;
             continue;
         }
-        // 只有完成的消息才计（time.completed 存在且 > 0）
         let completed = value
             .get("time")
             .and_then(|t| t.get("completed"))
             .and_then(|v| v.as_f64())
             .unwrap_or(0.0);
         if completed <= 0.0 {
+            state.pending.insert(id, time_created);
+            counts.in_progress += 1;
             continue;
         }
-        if state.ids.contains_key(&id) {
+        let Some(tokens) = message_tokens(&value["tokens"]) else {
+            state.pending.insert(id, time_created);
+            counts.unrecognized += 1;
             continue;
-        }
-        let tokens_of = |name: &str| {
-            value
-                .get("tokens")
-                .and_then(|t| t.get(name))
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0)
         };
-        let cache_read = value
-            .get("tokens")
-            .and_then(|t| t.get("cache"))
-            .and_then(|c| c.get("read"))
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        let cache_write = value
-            .get("tokens")
-            .and_then(|t| t.get("cache"))
-            .and_then(|c| c.get("write"))
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
         let provider = value
             .get("providerID")
             .and_then(|v| v.as_str())
             .map(str::to_string);
-        state.ids.insert(id, time_created);
-        out.push((
-            UsageEvent {
+        // A copied message preserves its session, creation time and counters.
+        // An ID collision alone is insufficient evidence of a copy.
+        let session = session.filter(|s| !s.is_empty());
+        let identity = super::history::fingerprint(&(
+            &id,
+            session
+                .clone()
+                .unwrap_or_else(|| super::tail::path_key(db_path)),
+            time_created,
+            &provider,
+            &value["modelID"],
+            &value["tokens"],
+        ));
+        if let Some(old) = state
+            .observations
+            .get(&observed_id)
+            .filter(|old| old.signature == identity)
+        {
+            if previous_high == 0 {
+                observations.insert(observed_id, old.clone());
+            }
+            counts.duplicates += 1;
+            continue;
+        }
+        // Keep every valid observation, including copies of an already
+        // booked row. The engine settles cross-database changes together.
+        let previous = previous.map(|old| old.signature.clone());
+        observations.insert(
+            observed_id.clone(),
+            Observation {
+                time: time_created,
+                signature: identity.clone(),
+            },
+        );
+        let mut history = super::history::Identity::new(
+            "opencode",
+            &super::history::fingerprint(&identity),
+            session.as_deref(),
+        );
+        history.set_parent(parent.as_deref());
+        history.input = value["tokens"]["input"].as_u64();
+        history.output = value["tokens"]["output"].as_u64();
+        history.cache = value["tokens"]["cache"]["read"].as_u64();
+        out.push(MessageChange {
+            id: observed_id,
+            signature: identity,
+            previous,
+            event: UsageEvent {
                 ts_ms: time_created,
                 model: value
                     .get("modelID")
                     .and_then(|v| v.as_str())
                     .unwrap_or("unknown")
                     .to_string(),
-                tokens: tokens_of("input")
-                    + tokens_of("output")
-                    + tokens_of("reasoning")
-                    + cache_read
-                    + cache_write,
+                tokens,
                 // 缓存命中率只统计 Kimi wire 与 ZCode 通道；本通道（OpenCode）不参与：恒 0/0
                 cache_read: 0,
                 input_total: 0,
+                history,
             },
             provider,
-        ));
+        });
     }
+    counts.failed = counts.unrecognized > 0;
+    state.file = file;
+    state.anchor = anchor;
+    state.rowid = high;
+    state.sweep = if end == split { 0 } else { end };
+    if previous_high == 0 {
+        state.observations.clear();
+    }
+    state.observations.extend(observations);
     state.watermark_ms = watermark;
-    out
+    (out, counts)
 }
 
 #[cfg(test)]
@@ -229,7 +572,7 @@ mod tests {
         assert_eq!(events[0].0.ts_ms, ts);
         assert_eq!(events[0].1.as_deref(), Some("kimi"));
         assert_eq!(state.watermark_ms, ts + 2);
-        assert_eq!(state.ids.len(), 1); // 只有计入的进去重集
+        assert_eq!(state.test_copies.len(), 1); // 只有计入的进去重集
 
         let _ = std::fs::remove_dir_all(&dir);
     }

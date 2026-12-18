@@ -40,6 +40,10 @@ export interface KimiQuota {
 /** 提供商：Kimi（用量监控）/ DeepSeek（开放平台余额）/ GLM Coding Plan（套餐额度） */
 export type AccountProvider = "kimi" | "deepseek" | "glm";
 
+/** 健康页里的提供商：比 AccountProvider 多一个 unknown——设置文件里未识别的值
+ *  （额度照 Kimi 接口请求、不发网页端请求，与既有行为一致） */
+export type HealthProvider = AccountProvider | "unknown";
+
 /** 单个账号（settings.json 的 accounts 数组元素；凭证本体不落盘在这里） */
 export interface Account {
   /** 稳定标识（uuid），keyring 槽位 / 文件名 / 命令参数都按它索引 */
@@ -248,6 +252,11 @@ export interface LocalUsageStats {
   recent_output_tok_per_sec?: number | null;
   /** 今日缓存命中率 0-1（即 daily 末位那天的 cache_hit_rate）；今日输入总量为 0 为 null */
   today_cache_hit_rate?: number | null;
+  /** 这份统计的覆盖是否完整，决定 0 能不能当「实测零」显示：
+   *  true = 全部本地来源都读到了，0 是实测值；false = 有来源不可达 / 超时 / 读失败，
+   *  数字只算下界；null / 缺省 = 还没有完成过扫描（或后端是 v1.12.0 及更早） */
+  measured?: boolean | null;
+  ambiguous_pairing?: boolean;
 }
 
 // ============ 主题 ============
@@ -284,6 +293,212 @@ export interface DeviceLoginState {
   error: string | null;
 }
 
+// ============ 数据来源与健康状态（get_data_health 的返回）============
+// 回答三个问题：数据从哪来、上次何时刷新成功、现在能不能信。
+// 只含汇总数字、脱敏来源标签与错误类别——不含路径、密钥、错误原文。
+
+/** 刷新失败的错误类别 */
+export type ErrorCategory =
+  /** 凭证无效 / 过期 / 被吊销，需要用户处理 */
+  | "unauthorized"
+  /** 超过时间预算 */
+  | "timeout"
+  /** 请求传输失败（断网 / 代理 / DNS） */
+  | "network"
+  /** 本地凭证读不到，或当前登录方式没有凭证 */
+  | "credential"
+  /** 服务端错误 / 响应无法解析 / 限流 */
+  | "service";
+
+/** 单个来源的可信状态。有过成功时旧值与成功时间永远保留、只按年龄分新鲜 / 陈旧，
+ *  刷新失败只是额外带上 error；「恰好等于刷新周期」算陈旧 */
+export type HealthState =
+  /** 上次成功在刷新周期内 */
+  | "fresh"
+  /** 有数据，但上次成功已超出刷新周期（或成功时间未知） */
+  | "stale"
+  /** 该来源没有配置凭证，不会发起请求 */
+  | "not_configured"
+  /** 已配置但还没有任何结果（尚未刷新 / 首次刷新进行中）；本地扫描 = 未扫描 */
+  | "never"
+  /** 已配置，最近一次刷新失败，没有任何数据 */
+  | "unavailable";
+
+/** 一家提供商支持的来源项（决定健康页列哪些来源、刷新时发哪些请求） */
+export interface ProviderCaps {
+  /** 官方额度接口（Kimi usages / GLM Coding Plan） */
+  quota: boolean;
+  /** 网页端月度总量（仅 Kimi） */
+  monthly: boolean;
+  /** 网页端会员等级（仅 Kimi） */
+  membership: boolean;
+  /** 账户余额（仅 DeepSeek） */
+  balance: boolean;
+}
+
+/** 单个来源的健康快照 */
+export interface SourceHealth {
+  state: HealthState;
+  /** 上次成功时间（epoch 秒）；从未成功为 null */
+  last_success_at: number | null;
+  /** 距上次成功的秒数（0 = 刚刚成功）；从未成功为 null */
+  age_secs: number | null;
+  /** 最近一次刷新失败的类别；上次刷新成功为 null */
+  error: ErrorCategory | null;
+  /** 鉴权已过期（数据保留但不再更新，需重新授权） */
+  auth_expired: boolean;
+}
+
+/** 单个账号的健康快照 */
+export interface AccountHealth {
+  account_id: string;
+  account_name: string;
+  provider: HealthProvider;
+  caps: ProviderCaps;
+  /** 官方额度（Kimi / GLM）或余额（DeepSeek） */
+  quota: SourceHealth;
+  /** 月度总量；该提供商没有这个来源时为 null */
+  monthly: SourceHealth | null;
+}
+
+/** 本地日志来源种类 */
+export type LocalSourceKind =
+  | "kimi_cli"
+  | "wsl"
+  | "extra_dir"
+  | "claude_code"
+  | "codex"
+  | "opencode"
+  | "zcode";
+
+/** 本地来源在一轮扫描里的状态 */
+export type LocalSourceState =
+  /** 已扫描、文件可读 */
+  | "ok"
+  /** 目录在但没有日志文件 */
+  | "empty"
+  /** 该工具未安装或未使用 */
+  | "not_found"
+  /** 未配置（额外目录为空） */
+  | "not_configured"
+  /** 探活失败（路径不存在 / 不可达） */
+  | "unreachable"
+  /** 隔离扫描超出时间预算，本轮无结果 */
+  | "timeout"
+  /** 读取失败（占用 / 权限 / 任务异常） */
+  | "read_error"
+  | "ambiguous_pairing"
+  /** 已登记但本轮不扫描（WSL 发行版未运行） */
+  | "idle";
+
+/** 整轮扫描的状态 */
+export type ScanStatus =
+  /** 进程内尚无完成的扫描 */
+  | "never"
+  /** 全部来源照常扫描 */
+  | "ok"
+  /** 有来源不可达 / 超时 / 读失败：数字可能偏小 */
+  | "partial"
+  /** 没有任何来源有日志 */
+  | "empty";
+
+/** 行分类计数：用量事件 / 普通非用量事件 / 未识别日志 / 被事件身份去重挡掉的重复记录 */
+export interface LineCounts {
+  usage: number;
+  non_usage: number;
+  unrecognized: number;
+  duplicates: number;
+}
+
+/** 「未识别日志类别 → 条数」。类别：invalid_json（不是合法 JSON）/ missing_time（缺时间）/
+ *  missing_identity（缺事件身份）/ malformed（字段损坏） */
+export interface KindCount {
+  kind: string;
+  count: number;
+}
+
+/** 单个本地来源的健康快照（本轮） */
+export interface LocalSourceHealth {
+  kind: LocalSourceKind;
+  /** 同类序号（1 起） */
+  ordinal: number;
+  /** 附加标签（仅 WSL 发行版名；其余 null） */
+  label: string | null;
+  state: LocalSourceState;
+  /** 发现的文件数 */
+  files: number;
+  /** 打不开 / 读失败的文件数 */
+  files_failed: number;
+  /** 结尾有写入中残行的文件数 */
+  partial_tails: number;
+  /** 本轮读到的最近一条用量事件时间（epoch **毫秒**）；本轮无新事件为 null */
+  last_event_at: number | null;
+  /** 本轮行分类 */
+  lines: LineCounts;
+  /** 本轮未识别日志按类别 */
+  unrecognized: KindCount[];
+  /** 本轮解析成功但归属不到任何账号的用量事件条数 */
+  unassigned_events: number;
+}
+
+/** 未归属 Token 汇总。measured=false 表示本轮有来源没读到：数字只是下界，
+ *  0 不能当实测零显示 */
+export interface UnassignedSummary {
+  today_tokens: number;
+  /** 最近 7 天（含今日） */
+  week_tokens: number;
+  /** 账本保留窗口（30 天）内合计 */
+  retained_tokens: number;
+  /** 账本建立以来解析成功但归属不到账号的用量事件累计条数 */
+  events: number;
+  /** 统计时段起点（最早一条未归属记录所在日期 YYYY-MM-DD）；从未有过为 null */
+  period_start_date: string | null;
+  /** 统计时段终点（本地今天） */
+  period_end_date: string;
+  /** 本轮扫描覆盖完整，以上数字（含 0）是实测值 */
+  measured: boolean;
+  ambiguous_pairing?: boolean;
+}
+
+/** 一轮扫描的健康快照 */
+export interface ScanHealth {
+  state: ScanStatus;
+  /** 上次完成扫描时间（epoch 秒） */
+  last_scan_at: number | null;
+  /** 账本建立（上一次全量重扫）时间（epoch 秒） */
+  first_scan_at: number | null;
+  sources: LocalSourceHealth[];
+  /** 本轮行分类 */
+  lines: LineCounts;
+  /** 账本建立以来行分类累计 */
+  lines_total: LineCounts;
+  /** 本轮未识别日志按类别 */
+  unrecognized: KindCount[];
+  /** 账本建立以来未识别日志按类别 */
+  unrecognized_total: KindCount[];
+  unassigned: UnassignedSummary;
+  /** 账本跟踪的文件总数 */
+  files_total: number;
+}
+
+/** get_data_health 的返回：远端来源逐账号 + 本地日志来源 */
+export interface DataHealth {
+  history_bytes?: number;
+  /** 生成时刻（epoch 秒），前端换算「多久以前」的基准 */
+  now: number;
+  /** 是否有一轮刷新在进行中 */
+  loading: boolean;
+  /** 远端来源，顺序 = 账号列表顺序 */
+  accounts: AccountHealth[];
+  local: ScanHealth;
+  /** 本地扫描整体新鲜度（never = 还没有完成过扫描） */
+  local_state: HealthState;
+  /** 远端来源的新鲜阈值（秒）= 自动刷新间隔 */
+  remote_fresh_secs: number;
+  /** 本地来源的新鲜阈值（秒）= 扫描周期 */
+  local_fresh_secs: number;
+}
+
 // ============ 第 6 步：更新检查契约 ============
 
 /** check_update 的返回。后端时间缓存：上次成功 6 小时 / 上次错误 10 分钟内复用旧结果，force 参数可强制走网络 */
@@ -298,4 +513,43 @@ export interface UpdateInfo {
   release_url: string | null;
   /** 检查失败原因（网络等）；成功为 null */
   error: string | null;
+}
+
+export type UsageHistorySource = "kimi" | "claude" | "codex" | "opencode" | "zcode";
+
+export interface UsageHistoryFilter {
+  account?: string;
+  source?: UsageHistorySource;
+  from?: string;
+  to?: string;
+  session?: string;
+  related_session?: string;
+  workflow?: string;
+  offset: number;
+}
+
+export interface UsageHistorySession {
+  session: string | null;
+  source: UsageHistorySource;
+  account: string;
+  parent: string | null;
+  workflow: string | null;
+  latest: number;
+  tokens: number;
+  calls: number;
+}
+
+export interface UsageHistoryCall {
+  time: number;
+  model: string;
+  input: number | null;
+  output: number | null;
+  cache: number | null;
+  tokens: number;
+}
+
+export interface UsageHistoryPage {
+  sessions: UsageHistorySession[];
+  calls: UsageHistoryCall[];
+  more: boolean;
 }

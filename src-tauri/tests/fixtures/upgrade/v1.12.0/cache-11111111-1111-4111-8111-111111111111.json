@@ -1,0 +1,36 @@
+{
+  "quota": {
+    "weekly": {
+      "used": 2100000.0,
+      "limit": 3000000.0,
+      "remaining": 900000.0,
+      "reset_time": "2026-08-02T16:00:00Z",
+      "percent_remaining": 30.0
+    },
+    "five_hour": {
+      "used": 450000.0,
+      "limit": 900000.0,
+      "remaining": 450000.0,
+      "reset_time": "2026-07-27T06:30:00Z",
+      "percent_remaining": 50.0
+    },
+    "membership_level": "PRO",
+    "booster": {
+      "enabled": false,
+      "balance_yuan": 0.0,
+      "monthly_charge_limit_enabled": false,
+      "monthly_charge_limit_yuan": 0.0,
+      "monthly_used_yuan": 0.0,
+      "topup_limit_yuan": 0.0
+    }
+  },
+  "fetched_at": 1785124800,
+  "monthly": {
+    "total_pct": 16.12,
+    "kimi_pct": 11.12,
+    "code_pct": 5.0,
+    "reset_time": "2026-08-01T00:00:00Z"
+  },
+  "monthly_expired": false,
+  "deepseek_balance": null
+}

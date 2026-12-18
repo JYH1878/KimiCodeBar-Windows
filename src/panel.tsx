@@ -7,12 +7,12 @@ import i18n, { resolveLang } from "./i18n";
 import { useTheme } from "./theme";
 import type { AccountPanel, HistoryPoint, LocalUsageStats, PanelState, QuotaDetail, UpdateInfo } from "./types";
 import { convertFileSrc } from "@tauri-apps/api/core";
-import { BACKGROUND_PRESETS, checkUpdate, getLocalUsage, getPanelState, getSettings, getUsageHistory, isTauri, refreshNow, openSettings, openExternalUrl, onQuotaUpdated, onSettingsChanged, onUpdateInfo, setPanelContentHeight, setPanelGlass } from "./ipc";
+import { BACKGROUND_PRESETS, checkUpdate, getLocalUsage, getPanelState, getSettings, getUsageHistory, isTauri, refreshNow, openSettings, openExternalUrl, onLocalUsageUpdated, onQuotaUpdated, onSettingsChanged, onUpdateInfo, setPanelContentHeight, setPanelGlass } from "./ipc";
 import { UsageCard, resetTimeText } from "./components/UsageCard";
 import { HeroPair } from "./components/HeroPair";
 import { MonthlyCard } from "./components/MonthlyCard";
 import { TrendCard } from "./components/TrendCard";
-import { LocalUsageCard, formatTokens } from "./components/LocalUsageCard";
+import { LocalUsageCard, localTokensText } from "./components/LocalUsageCard";
 import { MembershipCard } from "./components/MembershipCard";
 import { BoosterCard } from "./components/BoosterCard";
 import { ErrorBanner } from "./components/ErrorBanner";
@@ -293,10 +293,10 @@ function ovBurnBody(t: TFunction, stats: LocalUsageStats | null): React.ReactNod
   if (stats.last_scan_at === null) return <p className="ov-hint">{t("panel.noData")}</p>;
   return (
     <div className="ov-burn">
-      <span className="ov-burn-today">{formatTokens(stats.today_tokens)}</span>
+      <span className="ov-burn-today">{localTokensText(stats.today_tokens, stats.measured, stats.ambiguous_pairing)}</span>
       <span className="ov-burn-label">{t("localUsage.today")}</span>
       <span className="ov-burn-yesterday">
-        {t("localUsage.yesterday", { tokens: formatTokens(stats.yesterday_tokens) })}
+        {t("localUsage.yesterday", { tokens: localTokensText(stats.yesterday_tokens, stats.measured, stats.ambiguous_pairing) })}
       </span>
     </div>
   );
@@ -434,10 +434,10 @@ function OverviewMiniCard({
       ) : (
         <div className="ov-mini-nums">
           <span>
-            {formatTokens(stats.today_tokens)} {t("localUsage.today")}
+            {localTokensText(stats.today_tokens, stats.measured, stats.ambiguous_pairing)} {t("localUsage.today")}
           </span>
           <span className="ov-mini-sub">
-            {t("localUsage.yesterday", { tokens: formatTokens(stats.yesterday_tokens) })}
+            {t("localUsage.yesterday", { tokens: localTokensText(stats.yesterday_tokens, stats.measured, stats.ambiguous_pairing) })}
           </span>
         </div>
       );
@@ -1002,6 +1002,12 @@ function PanelApp() {
     });
   }, [fetchHistory, fetchLocalUsage]);
 
+  // 最新账号列表的引用：事件回调在挂载时注册一次，回调里按它补拉
+  const accountsRef = useRef<AccountPanel[]>([]);
+  useEffect(() => {
+    accountsRef.current = accounts;
+  }, [accounts]);
+
   /** C 招：离屏页闲时预热（issue #48 第二轮），首屏状态到达后跑一次。
    *  先预取全部账号的趋势/本地统计（首翻时数据已在手，消灭「数据到达挤进动画第一帧」的
    *  冷启动长帧）；齐套后逐个离屏详情页短暂翻 .preheat visible，完成首次样式/布局/光栅化
@@ -1111,12 +1117,18 @@ function PanelApp() {
         console.error("get_panel_state failed:", e);
         setState({ loading: false, accounts: [] });
       });
-    // 订阅后端主动推送（定时刷新完成后广播的 quota-updated）
+    // 订阅后端主动推送（刷新中各账号完成即广播 quota-updated，loading=true；
+    // 整轮结束再广播一次 loading=false 的最终快照）
     const unlisten = onQuotaUpdated((s) => {
       setState(s);
-      // 每次刷新成功后历史采样会增长、本地统计可能有新扫描结果：
-      // 补拉全部账号（不再只拉当前页——总览页/其他详情页也要跟着新），失败静默保留旧数据
-      refetchAllUsageData(s.accounts);
+      // 历史采样与本地统计只在整轮结算后统一补拉一次（中间进度不重复打 IPC）；
+      // 补拉全部账号（总览页/其他详情页也要跟着新），失败静默保留旧数据
+      if (!s.loading) refetchAllUsageData(s.accounts);
+    });
+    // v1.13.0 起刷新结果不再等本地扫描：扫描在刷新广播之后才完成时，后端补发
+    // local-usage-updated，这里只重拉全部账号的本地统计（配额与历史不动）
+    const unlistenLocal = onLocalUsageUpdated(() => {
+      accountsRef.current.forEach((a) => void fetchLocalUsage(a.account.id));
     });
     // 与首屏状态并行检查一次更新；失败（含 error 字段）静默，不打扰用户
     checkUpdate()
@@ -1133,10 +1145,11 @@ function PanelApp() {
       alive = false;
       cancelPreheat?.();
       unlisten();
+      unlistenLocal();
       unlistenUpdate();
       clearInterval(timer);
     };
-  }, [doRefresh, preheatPages, refetchAllUsageData]);
+  }, [doRefresh, preheatPages, refetchAllUsageData, fetchLocalUsage]);
 
   // 翻页后按需补拉该账号的历史采样（还没拉过的话）；页码 0 是总览页没有当前账号，accounts[-1] 为 undefined 自然跳过
   useEffect(() => {

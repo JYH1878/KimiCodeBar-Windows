@@ -33,6 +33,11 @@ jobs:
       - name: 前端构建（tsc 类型检查 + vite build）
         run: npm run build
 
+      # 前端单测：数据是 Rust serde 实际序列化的样本（src/__fixtures__/），
+      # 经真实 ipc.ts 与组件渲染路径消费；样本是否过期由后面的 cargo test 比对把关
+      - name: 前端单测（Vitest）
+        run: npm test
+
       - name: Rust 格式检查
         working-directory: src-tauri
         run: cargo fmt --check

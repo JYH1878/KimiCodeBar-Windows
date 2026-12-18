@@ -23,6 +23,7 @@ import {
 } from "./ipc";
 import { AccountsCard } from "./components/AccountsCard";
 import { BackgroundRow } from "./components/BackgroundRow";
+import { DataHealthCard } from "./components/DataHealthCard";
 import { HotkeyInput } from "./components/HotkeyInput";
 
 /** 通用设置表单的本地状态（数字输入框先按字符串持有，保存时解析钳制） */
@@ -108,8 +109,15 @@ function SettingsApp() {
   const [updateFound, setUpdateFound] = useState<UpdateInfo | null>(null);
   const [updateMsg, setUpdateMsg] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
   const updateTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  // 折叠卡片展开态：账号 / 通用设置 / 悬浮球 / 诊断与日志（默认收起；首装无账号时账号卡自动展开引导添加）
+  // 折叠卡片展开态：账号 / 数据来源与健康状态 / 通用设置 / 悬浮球 / 诊断与日志
+  // （默认收起；首装无账号时账号卡自动展开引导添加；浏览器 mock 带 ?mock=health-* 时
+  // 健康卡默认展开，便于脱离后端做视觉验收）
   const [accountsOpen, setAccountsOpen] = useState(false);
+  const [healthOpen, setHealthOpen] = useState(
+    () =>
+      !isTauri &&
+      (new URLSearchParams(window.location.search).get("mock") ?? "").startsWith("health"),
+  );
   const [generalOpen, setGeneralOpen] = useState(false);
   const [widgetOpen, setWidgetOpen] = useState(false);
   const [diagOpen, setDiagOpen] = useState(false);
@@ -191,11 +199,13 @@ function SettingsApp() {
       void i18n.changeLanguage(resolveLang(s.language));
       syncBackground(s.background_preset, s.background_image);
     });
-    // 面板「+」等入口的定位请求：展开账号卡并滚动聚焦添加表单
+    // 面板「+」等入口的定位请求：展开对应卡片并滚动聚焦（「+」→ 添加账号表单；数据健康 → 健康卡）
     const unlistenNavigate = onSettingsNavigate((section) => {
       if (section === "account-add") {
         setAccountsOpen(true);
         setAddFocusTick((n) => n + 1);
+      } else if (section === "data-health") {
+        setHealthOpen(true);
       }
     });
     return () => {
@@ -415,6 +425,10 @@ function SettingsApp() {
         onToggle={() => setAccountsOpen((v) => !v)}
         addFocusTick={addFocusTick}
       />
+
+      {/* B. 数据来源与健康状态（折叠卡片）：各账号适用来源的上次成功时间 / 新鲜度 /
+          失败类别，本地日志各来源的扫描状态，未归属 Token 与未识别日志汇总 */}
+      <DataHealthCard open={healthOpen} onToggle={() => setHealthOpen((v) => !v)} />
 
       {/* D. 通用设置（折叠卡片） */}
       <section className="scard">

@@ -83,6 +83,8 @@ fn main() {
         .manage(commands::AppState::new())
         .invoke_handler(tauri::generate_handler![
             commands::get_panel_state,
+            commands::get_data_health,
+            commands::query_local_token_history,
             commands::set_panel_content_height,
             commands::get_usage_history,
             commands::get_local_usage,

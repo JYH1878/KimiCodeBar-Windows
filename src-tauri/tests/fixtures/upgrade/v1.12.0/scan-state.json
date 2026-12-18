@@ -1,0 +1,38 @@
+{
+  "version": 6,
+  "last_scan_at": 1784025600,
+  "files": {
+    "{{KIMI_WIRE}}": 999999,
+    "{{CODEX_ROLLOUT}}": 1234
+  },
+  "buckets": {
+    "unassigned": {
+      "by_date": { "2026-07-14": 987654 },
+      "by_date_model": { "2026-07-14": { "kimi-code/k3": 987654 } },
+      "last_event_at": 1784025600000,
+      "by_date_cache_read": { "2026-07-14": 100000 },
+      "by_date_input": { "2026-07-14": 900000 },
+      "step_samples": []
+    },
+    "11111111-1111-4111-8111-111111111111": {
+      "by_date": { "2026-07-14": 555555 },
+      "by_date_model": { "2026-07-14": { "kimi-code/k3": 555555 } },
+      "last_event_at": 1784025600000,
+      "by_date_cache_read": {},
+      "by_date_input": { "2026-07-14": 500000 },
+      "step_samples": []
+    }
+  },
+  "claude_ids": {
+    "msg_upgrade_sample_1": { "tokens": 100, "seen_ms": 1784025600000 }
+  },
+  "codex_models": { "{{CODEX_ROLLOUT}}": "gpt-5" },
+  "codex_totals": { "{{CODEX_ROLLOUT}}": { "input": 1000, "cached": 100, "output": 200 } },
+  "kimi_models": { "{{KIMI_WIRE}}": "kimi-code/k3" },
+  "opencode": {
+    "C:\\Users\\upgrade-sample\\.local\\share\\opencode\\opencode.db": {
+      "watermark_ms": 1784025600000,
+      "ids": { "msg_upgrade_sample_1": 1784025600000 }
+    }
+  }
+}

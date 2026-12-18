@@ -4,7 +4,8 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use super::{ClaudeIdEntry, UsageEvent};
+use super::lines::{Parsed, UnrecognizedKind};
+use super::{HarnessCounts, UsageEvent};
 
 /// 归属 key：`~/.claude/settings.json` 的 `env.ANTHROPIC_AUTH_TOKEN`（空白按未配置）。
 /// OAuth 形态的 Claude 登录没有该字段，自然落未归属（设计内）
@@ -23,93 +24,111 @@ pub(super) fn auth_token(claude_dir: &Path) -> Option<String> {
 /// 递归收集 `projects/` 下全部 .jsonl（含 session 目录里的 subagents/ 与
 /// workflows/ 嵌套层级，journal.jsonl 等无 assistant 行的文件解析时天然跳过），
 /// 排序保证处理顺序确定（状态落盘内容可复现）
-pub(super) fn collect_files(claude_dir: &Path) -> Vec<PathBuf> {
-    let mut files = Vec::new();
-    collect_recursive(&claude_dir.join("projects"), &mut files);
-    files.sort();
-    files
+#[cfg(test)]
+fn collect_files(root: &Path) -> Vec<PathBuf> {
+    discover(root).0
 }
 
-fn collect_recursive(dir: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Ok(file_type) = entry.file_type() else {
-            continue;
-        };
-        if file_type.is_dir() {
-            collect_recursive(&path, out);
-        } else if file_type.is_file() && path.extension().and_then(|e| e.to_str()) == Some("jsonl")
-        {
-            out.push(path);
-        }
-    }
+pub(super) fn discover(root: &Path) -> (Vec<PathBuf>, bool) {
+    super::engine::logs(&[root.join("projects")], false)
 }
 
 /// 一条 assistant 消息的解析结果（去重键 = message.id）
 #[derive(Debug, PartialEq)]
 struct ClaudeMsg {
     id: String,
+    request: Option<String>,
+    session: Option<String>,
+    agent: Option<String>,
     ts_ms: i64,
     model: String,
+    parts: [u64; 4],
+    #[cfg(test)]
     tokens: u64,
 }
 
-/// 解析单行：只认 `"type":"assistant"` 行，tokens = usage 四字段之和
+#[derive(Default, serde::Deserialize)]
+struct Usage {
+    #[serde(default)]
+    input_tokens: u64,
+    #[serde(default)]
+    output_tokens: u64,
+    #[serde(default)]
+    cache_read_input_tokens: u64,
+    #[serde(default)]
+    cache_creation_input_tokens: u64,
+}
+
+/// 解析单行并归类：只认 `"type":"assistant"` 行，tokens = usage 四字段之和
 /// （input_tokens + output_tokens + cache_read_input_tokens +
 /// cache_creation_input_tokens），时间 = 顶层 timestamp（RFC3339）。
-/// 缺 message.id / 缺 timestamp / 坏 JSON 返回 None（无法定位去重键或日期）；
-/// 缺 model 计 "unknown" 桶、缺 usage 按 0（与 Kimi 解析同策略）
-fn parse_line(line: &str) -> Option<ClaudeMsg> {
-    #[derive(serde::Deserialize)]
-    struct Line {
-        #[serde(rename = "type")]
-        kind: String,
-        #[serde(default)]
-        message: Option<Message>,
-        #[serde(default)]
-        timestamp: Option<String>,
+/// 缺 message.id → 未识别（缺身份键：无法安全去重）；缺 timestamp → 未识别（无法定位日期）；
+/// 坏 JSON → 未识别；缺 model 计 "unknown" 桶、缺 usage 按 0（与 Kimi 解析同策略）
+fn parse_line_classified(line: &str) -> Parsed<ClaudeMsg> {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+        return Parsed::Unrecognized(UnrecognizedKind::InvalidJson);
+    };
+    if value.get("type").and_then(|kind| kind.as_str()) != Some("assistant") {
+        return Parsed::NonUsage;
     }
-    #[derive(serde::Deserialize)]
-    struct Message {
-        #[serde(default)]
-        id: Option<String>,
-        #[serde(default)]
-        model: Option<String>,
-        #[serde(default)]
-        usage: Option<Usage>,
-    }
-    #[derive(Default, serde::Deserialize)]
-    struct Usage {
-        #[serde(default)]
-        input_tokens: u64,
-        #[serde(default)]
-        output_tokens: u64,
-        #[serde(default)]
-        cache_read_input_tokens: u64,
-        #[serde(default)]
-        cache_creation_input_tokens: u64,
-    }
-
-    let line: Line = serde_json::from_str(line).ok()?;
-    if line.kind != "assistant" {
-        return None;
-    }
-    let message = line.message?;
-    let id = message.id?.trim().to_string();
-    if id.is_empty() {
-        return None;
-    }
-    let ts_ms = chrono::DateTime::parse_from_rfc3339(line.timestamp?.trim())
-        .ok()?
-        .timestamp_millis();
-    let usage = message.usage.unwrap_or_default();
-    Some(ClaudeMsg {
-        id,
+    let Some(message) = value.get("message").filter(|message| message.is_object()) else {
+        return Parsed::Unrecognized(UnrecognizedKind::Malformed);
+    };
+    let Some(id) = message
+        .get("id")
+        .and_then(|id| id.as_str())
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    else {
+        return Parsed::Unrecognized(UnrecognizedKind::MissingIdentity);
+    };
+    let timestamp = value.get("timestamp").and_then(|ts| ts.as_str());
+    let Some(ts_ms) = timestamp
+        .and_then(|ts| chrono::DateTime::parse_from_rfc3339(ts.trim()).ok())
+        .map(|dt| dt.timestamp_millis())
+    else {
+        return Parsed::Unrecognized(if timestamp.is_none() {
+            UnrecognizedKind::MissingTime
+        } else {
+            UnrecognizedKind::Malformed
+        });
+    };
+    // usage 缺失按 0 计；存在但形状不对（字段类型损坏）按未识别
+    let usage = match message.get("usage") {
+        None => Usage::default(),
+        Some(usage) => match serde_json::from_value::<Usage>(usage.clone()) {
+            Ok(usage) => usage,
+            Err(_) => return Parsed::Unrecognized(UnrecognizedKind::Malformed),
+        },
+    };
+    Parsed::Usage(ClaudeMsg {
+        id: id.to_owned(),
+        session: value["sessionId"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        request: value["requestId"]
+            .as_str()
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+            .map(str::to_owned),
+        agent: value["agentId"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned),
+        parts: [
+            usage.input_tokens,
+            usage.output_tokens,
+            usage.cache_read_input_tokens,
+            usage.cache_creation_input_tokens,
+        ],
         ts_ms,
-        model: message.model.unwrap_or_else(|| "unknown".to_string()),
+        model: message
+            .get("model")
+            .and_then(|model| model.as_str())
+            .unwrap_or("unknown")
+            .to_string(),
+        #[cfg(test)]
         tokens: usage.input_tokens
             + usage.output_tokens
             + usage.cache_read_input_tokens
@@ -117,49 +136,228 @@ fn parse_line(line: &str) -> Option<ClaudeMsg> {
     })
 }
 
-/// 本批新行按 message.id 去重出账（流式会把同一 id 写多次，取 tokens 最大者作代表），
-/// 再与跨扫描已计入值（ids，全局去重：resume 会话文件会复制旧消息）差分：
-/// 首见全计，补写只在变大时出差额，变小忽略。seen_ms 供 48h 裁剪。
-/// 返回事件按时间升序（状态落盘可复现）
-pub(super) fn settle_new_lines(
-    lines: &[String],
-    ids: &mut HashMap<String, ClaudeIdEntry>,
-) -> Vec<UsageEvent> {
-    // 本批内先归并：同 id 只留 tokens 最大的一行
-    let mut best: HashMap<String, ClaudeMsg> = HashMap::new();
-    for line in lines {
-        let Some(msg) = parse_line(line) else {
-            continue;
-        };
-        let replace = best
-            .get(&msg.id)
-            .map_or(true, |old| msg.tokens > old.tokens);
-        if replace {
-            best.insert(msg.id.clone(), msg);
+/// 解析单行：仅用量事件返回 Some（测试专用：既有入口，语义不变）
+#[cfg(test)]
+fn parse_line(line: &str) -> Option<ClaudeMsg> {
+    match parse_line_classified(line) {
+        Parsed::Usage(msg) => Some(msg),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
+pub(super) struct ClaudeIdEntry {
+    anonymous: Option<Snapshot>,
+    named: HashMap<String, Snapshot>,
+    pub seen_ms: i64,
+}
+
+impl ClaudeIdEntry {
+    pub fn evidence(&self) -> String {
+        let mut safe = self.clone();
+        for snapshot in safe.anonymous.iter_mut().chain(safe.named.values_mut()) {
+            snapshot.representative.model =
+                super::history::safe_model(&snapshot.representative.model).to_owned();
+        }
+        serde_json::to_string(&safe).expect("Claude evidence is serializable")
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct Snapshot {
+    parts: [u64; 4],
+    representative: UsageEvent,
+    bucket: String,
+}
+
+impl Snapshot {
+    fn merge(&mut self, incoming: Self) {
+        for (part, incoming) in self.parts.iter_mut().zip(incoming.parts) {
+            *part = (*part).max(incoming);
+        }
+        let rank = |event: &UsageEvent| (event.tokens, std::cmp::Reverse(event.ts_ms));
+        if rank(&incoming.representative) > rank(&self.representative)
+            || (rank(&incoming.representative) == rank(&self.representative)
+                && incoming.representative.model < self.representative.model)
+        {
+            self.representative = incoming.representative;
         }
     }
-    let mut events = Vec::new();
-    for (id, msg) in best {
-        let counted = ids.get(&id).map_or(0, |entry| entry.tokens);
-        if msg.tokens > counted {
-            events.push(UsageEvent {
+
+    fn contribution(&self) -> Option<(String, UsageEvent)> {
+        let tokens = self.parts.into_iter().fold(0u64, u64::saturating_add);
+        (tokens > 0).then(|| {
+            let mut event = self.representative.clone();
+            event.tokens = tokens;
+            event.history.input = Some(
+                self.parts[0]
+                    .saturating_add(self.parts[2])
+                    .saturating_add(self.parts[3]),
+            );
+            event.history.output = Some(self.parts[1]);
+            event.history.cache = Some(self.parts[2]);
+            (self.bucket.clone(), event)
+        })
+    }
+}
+
+type Contributions = HashMap<Option<String>, (String, UsageEvent)>;
+
+impl ClaudeIdEntry {
+    fn absorb(&mut self, msg: ClaudeMsg, bucket: &str) {
+        self.seen_ms = self.seen_ms.max(msg.ts_ms);
+        let mut history = super::history::Identity::new("claude", "", msg.session.as_deref());
+        if let Some((session, agent)) = msg.session.as_deref().zip(msg.agent.as_deref()) {
+            history.set_parent(Some(session));
+            history.session = Some(super::history::fingerprint(&(session, agent)));
+        }
+        let snapshot = Snapshot {
+            parts: msg.parts,
+            representative: UsageEvent {
                 ts_ms: msg.ts_ms,
-                model: msg.model.clone(),
-                tokens: msg.tokens - counted,
-                // 缓存命中率只统计 Kimi wire 与 ZCode 通道；本通道（Claude
-                // 流式差分，分量改造出范围）不参与：恒 0/0
+                model: msg.model,
+                tokens: msg.parts.into_iter().fold(0u64, u64::saturating_add),
                 cache_read: 0,
                 input_total: 0,
-            });
-        }
-        ids.insert(
-            id,
-            ClaudeIdEntry {
-                tokens: msg.tokens.max(counted),
-                seen_ms: msg.ts_ms,
+                history,
             },
-        );
+            bucket: bucket.to_owned(),
+        };
+        if let Some(request) = msg.request.as_deref().map(super::history::fingerprint) {
+            self.named
+                .entry(request)
+                .and_modify(|old| old.merge(snapshot.clone()))
+                .or_insert(snapshot);
+        } else if let Some(old) = &mut self.anonymous {
+            old.merge(snapshot);
+        } else {
+            self.anonymous = Some(snapshot);
+        }
     }
+
+    fn contributions(&self) -> Contributions {
+        if let Some(anonymous) = &self.anonymous {
+            if self.named.len() == 1 {
+                let mut merged = anonymous.clone();
+                merged.merge(self.named.values().next().unwrap().clone());
+                return merged
+                    .contribution()
+                    .map(|value| (None, value))
+                    .into_iter()
+                    .collect();
+            }
+        }
+        let mut contributions: Contributions = self
+            .named
+            .iter()
+            .filter_map(|(id, snapshot)| {
+                snapshot
+                    .contribution()
+                    .map(|value| (Some(id.clone()), value))
+            })
+            .collect();
+        if let Some(value) = self
+            .anonymous
+            .as_ref()
+            .filter(|_| self.named.is_empty() || self.ambiguous())
+            .and_then(Snapshot::contribution)
+        {
+            contributions.insert(None, value);
+        }
+        contributions
+    }
+
+    pub fn ambiguous(&self) -> bool {
+        self.named.len() > 1
+            && self.anonymous.as_ref().is_some_and(|anonymous| {
+                !self.named.values().any(|snapshot| {
+                    snapshot
+                        .parts
+                        .iter()
+                        .zip(anonymous.parts)
+                        .all(|(known, missing)| *known >= missing)
+                })
+            })
+    }
+}
+
+pub(super) struct Revision {
+    pub before: Option<(String, UsageEvent)>,
+    pub after: Option<(String, UsageEvent)>,
+}
+
+/// Keep anonymous observations and explicit requests separately. A later
+/// request can undo the provisional merge without losing either observation.
+pub(super) fn settle_new_lines_counted(
+    lines: &[String],
+    ids: &mut HashMap<String, ClaudeIdEntry>,
+    bucket: &str,
+    restore: impl Fn(&str) -> Option<ClaudeIdEntry>,
+) -> (Vec<Revision>, HarnessCounts, Vec<String>) {
+    let mut counts = HarnessCounts::default();
+    let mut previous = HashMap::new();
+    for line in lines {
+        match parse_line_classified(line) {
+            Parsed::Usage(msg) => {
+                counts.lines.usage += 1;
+                let id = super::history::fingerprint(&msg.id);
+                let entry = ids
+                    .entry(id.clone())
+                    .or_insert_with(|| restore(&id).unwrap_or_default());
+                previous.entry(id).or_insert_with(|| entry.contributions());
+                entry.absorb(msg, bucket);
+            }
+            Parsed::NonUsage => counts.lines.non_usage += 1,
+            Parsed::Unrecognized(kind) => counts.unrecognized(kind),
+        }
+    }
+    let mut revisions = Vec::new();
+    let mut evidence = Vec::new();
+    for (message, mut before) in previous {
+        let mut changed = false;
+        let identify = |key: &Option<String>, (bucket, mut event): (String, UsageEvent)| {
+            event.history.key = super::history::fingerprint(&(&message, key));
+            (bucket, event)
+        };
+        for (key, after) in ids[&message].contributions() {
+            let before = before.remove(&key).map(|value| identify(&key, value));
+            let after = identify(&key, after);
+            if before.as_ref() != Some(&after) {
+                revisions.push(Revision {
+                    before,
+                    after: Some(after),
+                });
+                changed = true;
+            }
+        }
+        changed |= !before.is_empty();
+        revisions.extend(before.into_iter().map(|(key, value)| Revision {
+            before: Some(identify(&key, value)),
+            after: None,
+        }));
+        if changed {
+            evidence.push(message);
+        } else {
+            counts.lines.duplicates += 1;
+        }
+    }
+    (revisions, counts, evidence)
+}
+
+/// Assert the established cumulative-token differences independently of how
+/// the engine moves a contribution between buckets.
+#[cfg(test)]
+fn settle_new_lines(lines: &[String], ids: &mut HashMap<String, ClaudeIdEntry>) -> Vec<UsageEvent> {
+    let mut events = settle_new_lines_counted(lines, ids, super::UNASSIGNED_BUCKET, |_| None)
+        .0
+        .into_iter()
+        .filter_map(|change| {
+            let (_, mut event) = change.after?;
+            let before = change.before.map_or(0, |(_, event)| event.tokens);
+            event.tokens = event.tokens.saturating_sub(before);
+            (event.tokens > 0).then_some(event)
+        })
+        .collect::<Vec<_>>();
     events.sort_by_key(|event| event.ts_ms);
     events
 }

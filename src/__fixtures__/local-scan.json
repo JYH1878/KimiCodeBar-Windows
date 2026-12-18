@@ -1,0 +1,498 @@
+{
+  "now": 1785124800,
+  "coverage_ok": {
+    "health": {
+      "state": "ok",
+      "last_scan_at": 1785124800,
+      "first_scan_at": 1785124800,
+      "sources": [
+        {
+          "kind": "kimi_cli",
+          "ordinal": 1,
+          "label": null,
+          "state": "ok",
+          "files": 1,
+          "files_failed": 0,
+          "partial_tails": 1,
+          "last_event_at": 1785119400000,
+          "lines": {
+            "usage": 3,
+            "non_usage": 1,
+            "unrecognized": 2,
+            "duplicates": 0
+          },
+          "unrecognized": [
+            {
+              "kind": "invalid_json",
+              "count": 1
+            },
+            {
+              "kind": "missing_time",
+              "count": 1
+            }
+          ],
+          "unassigned_events": 3
+        },
+        {
+          "kind": "extra_dir",
+          "ordinal": 1,
+          "label": null,
+          "state": "not_configured",
+          "files": 0,
+          "files_failed": 0,
+          "partial_tails": 0,
+          "last_event_at": null,
+          "lines": {
+            "usage": 0,
+            "non_usage": 0,
+            "unrecognized": 0,
+            "duplicates": 0
+          },
+          "unrecognized": [],
+          "unassigned_events": 0
+        },
+        {
+          "kind": "claude_code",
+          "ordinal": 1,
+          "label": null,
+          "state": "ok",
+          "files": 2,
+          "files_failed": 0,
+          "partial_tails": 0,
+          "last_event_at": null,
+          "lines": {
+            "usage": 1,
+            "non_usage": 0,
+            "unrecognized": 0,
+            "duplicates": 1
+          },
+          "unrecognized": [],
+          "unassigned_events": 0
+        },
+        {
+          "kind": "codex",
+          "ordinal": 1,
+          "label": null,
+          "state": "not_found",
+          "files": 0,
+          "files_failed": 0,
+          "partial_tails": 0,
+          "last_event_at": null,
+          "lines": {
+            "usage": 0,
+            "non_usage": 0,
+            "unrecognized": 0,
+            "duplicates": 0
+          },
+          "unrecognized": [],
+          "unassigned_events": 0
+        },
+        {
+          "kind": "zcode",
+          "ordinal": 1,
+          "label": null,
+          "state": "not_found",
+          "files": 0,
+          "files_failed": 0,
+          "partial_tails": 0,
+          "last_event_at": null,
+          "lines": {
+            "usage": 0,
+            "non_usage": 0,
+            "unrecognized": 0,
+            "duplicates": 0
+          },
+          "unrecognized": [],
+          "unassigned_events": 0
+        },
+        {
+          "kind": "opencode",
+          "ordinal": 1,
+          "label": null,
+          "state": "not_found",
+          "files": 0,
+          "files_failed": 0,
+          "partial_tails": 0,
+          "last_event_at": null,
+          "lines": {
+            "usage": 0,
+            "non_usage": 0,
+            "unrecognized": 0,
+            "duplicates": 0
+          },
+          "unrecognized": [],
+          "unassigned_events": 0
+        }
+      ],
+      "lines": {
+        "usage": 4,
+        "non_usage": 1,
+        "unrecognized": 2,
+        "duplicates": 1
+      },
+      "lines_total": {
+        "usage": 7,
+        "non_usage": 1,
+        "unrecognized": 2,
+        "duplicates": 1
+      },
+      "unrecognized": [
+        {
+          "kind": "invalid_json",
+          "count": 1
+        },
+        {
+          "kind": "missing_time",
+          "count": 1
+        }
+      ],
+      "unrecognized_total": [
+        {
+          "kind": "invalid_json",
+          "count": 1
+        },
+        {
+          "kind": "missing_time",
+          "count": 1
+        }
+      ],
+      "unassigned": {
+        "today_tokens": 450,
+        "week_tokens": 1450,
+        "retained_tokens": 1450,
+        "events": 6,
+        "period_start_date": "2026-07-25",
+        "period_end_date": "2026-07-27",
+        "measured": true
+      },
+      "files_total": 3
+    },
+    "active_today": {
+      "today_tokens": 450,
+      "yesterday_tokens": 900,
+      "daily": [
+        {
+          "date": "2026-07-21",
+          "tokens": 0,
+          "cache_hit_rate": null
+        },
+        {
+          "date": "2026-07-22",
+          "tokens": 0,
+          "cache_hit_rate": null
+        },
+        {
+          "date": "2026-07-23",
+          "tokens": 0,
+          "cache_hit_rate": null
+        },
+        {
+          "date": "2026-07-24",
+          "tokens": 0,
+          "cache_hit_rate": null
+        },
+        {
+          "date": "2026-07-25",
+          "tokens": 100,
+          "cache_hit_rate": null
+        },
+        {
+          "date": "2026-07-26",
+          "tokens": 900,
+          "cache_hit_rate": 0.0
+        },
+        {
+          "date": "2026-07-27",
+          "tokens": 450,
+          "cache_hit_rate": 0.0
+        }
+      ],
+      "by_model": [
+        {
+          "model": "claude-opus-4-6",
+          "tokens": 300
+        },
+        {
+          "model": "kimi-code/k3",
+          "tokens": 150
+        }
+      ],
+      "last_scan_at": 1785124800,
+      "last_event_at": 1785119400000,
+      "recent_output_tok_per_sec": null,
+      "today_cache_hit_rate": 0.0,
+      "measured": true
+    },
+    "quiet_today": {
+      "today_tokens": 0,
+      "yesterday_tokens": 900,
+      "daily": [
+        {
+          "date": "2026-07-21",
+          "tokens": 0,
+          "cache_hit_rate": null
+        },
+        {
+          "date": "2026-07-22",
+          "tokens": 0,
+          "cache_hit_rate": null
+        },
+        {
+          "date": "2026-07-23",
+          "tokens": 0,
+          "cache_hit_rate": null
+        },
+        {
+          "date": "2026-07-24",
+          "tokens": 0,
+          "cache_hit_rate": null
+        },
+        {
+          "date": "2026-07-25",
+          "tokens": 100,
+          "cache_hit_rate": null
+        },
+        {
+          "date": "2026-07-26",
+          "tokens": 900,
+          "cache_hit_rate": 0.0
+        },
+        {
+          "date": "2026-07-27",
+          "tokens": 0,
+          "cache_hit_rate": null
+        }
+      ],
+      "by_model": [],
+      "last_scan_at": 1785124800,
+      "last_event_at": 1785074400000,
+      "recent_output_tok_per_sec": null,
+      "today_cache_hit_rate": null,
+      "measured": true
+    }
+  },
+  "partial": {
+    "health": {
+      "state": "partial",
+      "last_scan_at": 1785124800,
+      "first_scan_at": 1785124800,
+      "sources": [
+        {
+          "kind": "kimi_cli",
+          "ordinal": 1,
+          "label": null,
+          "state": "ok",
+          "files": 1,
+          "files_failed": 0,
+          "partial_tails": 1,
+          "last_event_at": 1785119400000,
+          "lines": {
+            "usage": 3,
+            "non_usage": 1,
+            "unrecognized": 2,
+            "duplicates": 0
+          },
+          "unrecognized": [
+            {
+              "kind": "invalid_json",
+              "count": 1
+            },
+            {
+              "kind": "missing_time",
+              "count": 1
+            }
+          ],
+          "unassigned_events": 3
+        },
+        {
+          "kind": "extra_dir",
+          "ordinal": 1,
+          "label": null,
+          "state": "unreachable",
+          "files": 0,
+          "files_failed": 0,
+          "partial_tails": 0,
+          "last_event_at": null,
+          "lines": {
+            "usage": 0,
+            "non_usage": 0,
+            "unrecognized": 0,
+            "duplicates": 0
+          },
+          "unrecognized": [],
+          "unassigned_events": 0
+        },
+        {
+          "kind": "claude_code",
+          "ordinal": 1,
+          "label": null,
+          "state": "ok",
+          "files": 2,
+          "files_failed": 0,
+          "partial_tails": 0,
+          "last_event_at": null,
+          "lines": {
+            "usage": 1,
+            "non_usage": 0,
+            "unrecognized": 0,
+            "duplicates": 1
+          },
+          "unrecognized": [],
+          "unassigned_events": 0
+        },
+        {
+          "kind": "codex",
+          "ordinal": 1,
+          "label": null,
+          "state": "not_found",
+          "files": 0,
+          "files_failed": 0,
+          "partial_tails": 0,
+          "last_event_at": null,
+          "lines": {
+            "usage": 0,
+            "non_usage": 0,
+            "unrecognized": 0,
+            "duplicates": 0
+          },
+          "unrecognized": [],
+          "unassigned_events": 0
+        },
+        {
+          "kind": "zcode",
+          "ordinal": 1,
+          "label": null,
+          "state": "not_found",
+          "files": 0,
+          "files_failed": 0,
+          "partial_tails": 0,
+          "last_event_at": null,
+          "lines": {
+            "usage": 0,
+            "non_usage": 0,
+            "unrecognized": 0,
+            "duplicates": 0
+          },
+          "unrecognized": [],
+          "unassigned_events": 0
+        },
+        {
+          "kind": "opencode",
+          "ordinal": 1,
+          "label": null,
+          "state": "not_found",
+          "files": 0,
+          "files_failed": 0,
+          "partial_tails": 0,
+          "last_event_at": null,
+          "lines": {
+            "usage": 0,
+            "non_usage": 0,
+            "unrecognized": 0,
+            "duplicates": 0
+          },
+          "unrecognized": [],
+          "unassigned_events": 0
+        }
+      ],
+      "lines": {
+        "usage": 4,
+        "non_usage": 1,
+        "unrecognized": 2,
+        "duplicates": 1
+      },
+      "lines_total": {
+        "usage": 7,
+        "non_usage": 1,
+        "unrecognized": 2,
+        "duplicates": 1
+      },
+      "unrecognized": [
+        {
+          "kind": "invalid_json",
+          "count": 1
+        },
+        {
+          "kind": "missing_time",
+          "count": 1
+        }
+      ],
+      "unrecognized_total": [
+        {
+          "kind": "invalid_json",
+          "count": 1
+        },
+        {
+          "kind": "missing_time",
+          "count": 1
+        }
+      ],
+      "unassigned": {
+        "today_tokens": 450,
+        "week_tokens": 1450,
+        "retained_tokens": 1450,
+        "events": 6,
+        "period_start_date": "2026-07-25",
+        "period_end_date": "2026-07-27",
+        "measured": false
+      },
+      "files_total": 3
+    },
+    "lower_bound": {
+      "today_tokens": 450,
+      "yesterday_tokens": 900,
+      "daily": [
+        {
+          "date": "2026-07-21",
+          "tokens": 0,
+          "cache_hit_rate": null
+        },
+        {
+          "date": "2026-07-22",
+          "tokens": 0,
+          "cache_hit_rate": null
+        },
+        {
+          "date": "2026-07-23",
+          "tokens": 0,
+          "cache_hit_rate": null
+        },
+        {
+          "date": "2026-07-24",
+          "tokens": 0,
+          "cache_hit_rate": null
+        },
+        {
+          "date": "2026-07-25",
+          "tokens": 100,
+          "cache_hit_rate": null
+        },
+        {
+          "date": "2026-07-26",
+          "tokens": 900,
+          "cache_hit_rate": 0.0
+        },
+        {
+          "date": "2026-07-27",
+          "tokens": 450,
+          "cache_hit_rate": 0.0
+        }
+      ],
+      "by_model": [
+        {
+          "model": "claude-opus-4-6",
+          "tokens": 300
+        },
+        {
+          "model": "kimi-code/k3",
+          "tokens": 150
+        }
+      ],
+      "last_scan_at": 1785124800,
+      "last_event_at": 1785119400000,
+      "recent_output_tok_per_sec": null,
+      "today_cache_hit_rate": 0.0,
+      "measured": false
+    }
+  }
+}

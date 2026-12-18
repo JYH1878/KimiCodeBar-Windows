@@ -1,0 +1,22 @@
+{
+  "quota": {
+    "weekly": {
+      "used": 400000.0,
+      "limit": 2000000.0,
+      "remaining": 1600000.0,
+      "reset_time": "2026-08-02T16:00:00Z",
+      "percent_remaining": 80.0
+    },
+    "five_hour": {
+      "used": 100000.0,
+      "limit": 500000.0,
+      "remaining": 400000.0,
+      "reset_time": "2026-07-27T06:30:00Z",
+      "percent_remaining": 80.0
+    }
+  },
+  "fetched_at": 1785124800,
+  "monthly": null,
+  "monthly_expired": false,
+  "deepseek_balance": null
+}

@@ -174,13 +174,19 @@ fn state_version_mismatch_discards_old_state() {
     assert_eq!(discarded.version, STATE_VERSION);
 
     // 当前版本状态 → 原样保留（版本字段随 save_state 落盘，下次 load 不再误判）
-    let mut state = fresh_state();
-    state.files.insert("a.jsonl".to_string(), 7);
-    save_state(&path, &state).unwrap();
+    let mut fresh_state = fresh_state();
+    // 游标值取偏移 7（旧形态写法：裸偏移）
+    fresh_state
+        .files
+        .insert("a.jsonl".to_string(), FileCursor::legacy(7));
+    save_state(&path, &fresh_state).unwrap();
     let text = std::fs::read_to_string(&path).unwrap();
     assert!(text.contains(&format!("\"version\": {STATE_VERSION}")));
     let kept = load_state(&path);
-    assert_eq!(kept.files.get("a.jsonl"), Some(&7));
+    assert_eq!(
+        kept.files.get("a.jsonl").map(|cursor| cursor.offset),
+        Some(7)
+    );
 }
 
 // ---- 日期分桶 ----
@@ -267,6 +273,7 @@ fn aggregator_by_model_top5_desc_with_tiebreak() {
     let mut other_day_models = HashMap::new();
     other_day_models.insert("zulu".to_string(), 999);
     let agg = UsageAggregator {
+        events: 0,
         by_date: HashMap::new(),
         by_date_model: HashMap::from([
             ("2026-07-27".to_string(), today_models),
@@ -1063,6 +1070,108 @@ fn v5_state_discarded_and_full_rescan() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn v6_state_sample_discarded_and_rescanned_as_current_version() {
+    // STATE_VERSION 6→7（v1.12.0 → 现行）：升级样本取自 v1.12.0 的真实落盘形状
+    // （tests/fixtures/upgrade/v1.12.0/scan-state.json：version 6、路径 → 裸偏移数字、
+    // 旧账本的幽灵聚合与去重表）。整体丢弃 → 按现存文件全量重扫：幽灵数字不出现、
+    // 真实事件计一次、落盘升到当前版本并换上可验证的新游标
+    let dir = temp_dir("local-usage-v6-sample");
+    let sessions = dir.join("sessions");
+    let state_path = dir.join("config").join("scan-state.json");
+    let tz = tz8();
+    let now = ms("2026-07-27T12:00:00+08:00");
+
+    let file = write_wire(
+        &sessions,
+        "main",
+        &[usage_line(
+            "kimi-code/k3",
+            "2026-07-27T10:00:00+08:00",
+            100,
+            10,
+        )],
+    );
+    let today_tokens = 100 + 10 + 11264;
+
+    // 样本里的路径是占位符（真实路径因机器而异），其余原样落盘
+    let fixture = format!(
+        "{}/tests/fixtures/upgrade/v1.12.0/scan-state.json",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let text = std::fs::read_to_string(&fixture)
+        .unwrap_or_else(|e| panic!("读取升级样本失败 {fixture}: {e}"));
+    let mut v6: serde_json::Value = serde_json::from_str(&text).expect("升级样本是合法 JSON");
+    assert_eq!(v6["version"], 6, "升级样本必须是 v1.12.0 的格式版本");
+    assert!(
+        v6["files"]["{{KIMI_WIRE}}"].is_u64(),
+        "v1.12.0 的文件游标是裸偏移数字（没有身份与内容锚点）"
+    );
+    assert_eq!(
+        v6["buckets"][UNASSIGNED_BUCKET]["by_date"]["2026-07-14"],
+        987654
+    );
+    let key = file.to_string_lossy().into_owned();
+    // 样本里另有一条 Codex 游标：换成临时目录下的路径（本用例不建这个文件，它同样要被丢弃）
+    let codex_key = sessions
+        .parent()
+        .unwrap()
+        .join("rollout-upgrade-sample.jsonl")
+        .to_string_lossy()
+        .into_owned();
+    for table in ["files", "codex_models", "codex_totals", "kimi_models"] {
+        let Some(rows) = v6[table].as_object_mut() else {
+            panic!("升级样本缺少 {table} 表");
+        };
+        // 每张表只含与自己格式相关的占位符：替换出现的那些，之后不得残留
+        for (placeholder, real) in [("{{KIMI_WIRE}}", &key), ("{{CODEX_ROLLOUT}}", &codex_key)] {
+            if let Some(row) = rows.remove(placeholder) {
+                rows.insert(real.clone(), row);
+            }
+        }
+        assert!(
+            rows.keys().all(|k| !k.contains("{{")),
+            "升级样本的 {table} 表仍有未替换的占位符"
+        );
+    }
+    std::fs::create_dir_all(state_path.parent().unwrap()).unwrap();
+    std::fs::write(&state_path, serde_json::to_vec(&v6).unwrap()).unwrap();
+
+    let stats = scan_unassigned(&sessions, &state_path, now, &tz);
+    assert_eq!(
+        stats.today_tokens, today_tokens,
+        "v6 幽灵聚合必须丢弃、真实事件全量重扫计一次"
+    );
+    assert_eq!(
+        stats.daily.iter().map(|day| day.tokens).sum::<u64>(),
+        today_tokens,
+        "旧账本的按日累计一个都不能带进新账本"
+    );
+    assert_eq!(stats.measured, Some(true), "单来源读全：数字是实测值");
+
+    let state = load_state(&state_path);
+    assert_eq!(state.version, STATE_VERSION);
+    assert!(
+        state.first_scan_at.is_some(),
+        "丢弃旧账本后重扫要记下新账本的建立时间"
+    );
+    assert!(
+        state.files.get(&key).is_some_and(FileCursor::is_verifiable),
+        "新游标带已计入前缀的内容哈希，不再是裸偏移"
+    );
+    assert_eq!(
+        state.buckets[UNASSIGNED_BUCKET].by_date.get("2026-07-27"),
+        Some(&today_tokens)
+    );
+    assert_eq!(
+        state.buckets[UNASSIGNED_BUCKET].by_date.get("2026-07-14"),
+        None,
+        "幽灵日期不得进入新账本"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // ---- 缓存命中率 ----
 
 #[test]
@@ -1099,6 +1208,7 @@ fn aggregator_cache_hit_rate_per_day_and_none_cases() {
         tokens: 500,
         cache_read: 0,
         input_total: 0,
+        history: Default::default(),
     };
     agg.add(&pure_output, &tz);
     // 前天：一条 Kimi 事件 + 一条 harness 事件（0/0）→ harness 不进分子分母
@@ -1112,6 +1222,7 @@ fn aggregator_cache_hit_rate_per_day_and_none_cases() {
         tokens: 7777,
         cache_read: 0,
         input_total: 0,
+        history: Default::default(),
     };
     agg.add(&harness_event, &tz);
 

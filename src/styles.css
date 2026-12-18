@@ -1829,6 +1829,160 @@ input[type="range"] {
   accent-color: var(--accent);
 }
 
+/* ===== 数据来源与健康状态（设置页卡片） ===== */
+
+.health-card { gap: 8px; }
+
+/* 状态徽标：ok=正常；warn=需留意；err=读不到；muted=不适用。
+   ok 用 --ok-dot（浅色主题下是更深的绿，白底上可读） */
+.health-badge {
+  display: inline-block;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  font-size: 11px;
+  line-height: 16px;
+  white-space: nowrap;
+}
+
+.health-badge.tone-ok {
+  color: var(--ok-dot);
+  border-color: var(--ok-border);
+  background-color: var(--ok-bg);
+}
+
+.health-badge.tone-warn {
+  color: var(--warn-text);
+  border-color: rgba(224, 175, 104, .4);
+  background-color: rgba(224, 175, 104, .12);
+}
+
+.health-badge.tone-err {
+  color: var(--danger-text);
+  border-color: var(--danger-border);
+  background-color: var(--danger-bg);
+}
+
+.health-badge.tone-muted {
+  color: var(--muted);
+  border-color: var(--border);
+}
+
+.health-subhead {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 2px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-2);
+}
+
+/* 一个账号 / 一个汇总块 */
+.health-account,
+.health-block {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+
+.health-account-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.health-account-name {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.health-provider,
+.health-caps {
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.health-block-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-2);
+}
+
+/* 来源行：名称 + 状态徽标一行，时间与备注另起一行（窄窗口不挤） */
+.health-row + .health-row {
+  margin-top: 5px;
+  padding-top: 5px;
+  border-top: 1px dashed var(--border);
+}
+
+.health-row-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.health-source {
+  color: var(--text-2);
+  overflow-wrap: anywhere;
+}
+
+.health-row-meta {
+  margin-top: 2px;
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+.health-figures {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 18px;
+}
+
+.health-figure {
+  display: flex;
+  flex-direction: column;
+}
+
+.health-figure-value {
+  font-family: var(--font-num);
+  font-size: 15px;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+
+.health-figure-label {
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.health-kinds {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 3px 12px;
+  font-size: 12px;
+}
+
+.health-kinds dt { color: var(--text-2); }
+
+.health-kinds dd {
+  color: var(--muted);
+  text-align: right;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
 @media (max-width: 400px) {
   .settings { padding-inline: var(--space-3); }
   .settings .form-row, .row-end, .account-actions { flex-wrap: wrap; }
@@ -1841,4 +1995,59 @@ input[type="range"] {
   .ov-window-head { gap: var(--space-1); }
   .ov-window-reset { overflow-wrap: anywhere; white-space: normal; }
   .fetched-at { font-size: 10px; }
+}
+
+.usage-history-filters {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.usage-history-filters label {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+
+.usage-history-filters input,
+.usage-history-filters select {
+  width: 100%;
+  min-width: 0;
+  font: inherit;
+  color: var(--text);
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 5px 7px;
+  color-scheme: dark;
+}
+
+[data-theme="light"] .usage-history-filters input,
+[data-theme="light"] .usage-history-filters select {
+  color-scheme: light;
+}
+
+.usage-history-session {
+  width: 100%;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+  text-align: start;
+  background: transparent;
+  border: 0;
+  padding-inline: 6px;
+}
+
+.usage-history-session:hover {
+  background: var(--bg);
+}
+
+.usage-history-model {
+  overflow-wrap: anywhere;
+}
+
+.usage-history-nav {
+  gap: 8px;
+  margin-top: 8px;
 }

@@ -75,7 +75,137 @@
     "todayQuotaPct": "({{pct}}% of weekly quota)",
     "recentOutputRate": "Output rate (10 min): {{rate}} tok/s",
     "todayCacheHitRate": "Cache hit rate today: {{pct}}%",
-    "cacheHitRateShort": "hit rate {{pct}}%"
+    "cacheHitRateShort": "hit rate {{pct}}%",
+    "pairingHint": "Some usage records may describe the same call. Totals are provisional.",
+    "partialHint": "Some local sources could not be read; numbers may be too low (\"—\" = unknown whether 0)"
+  },
+  "dataHealth": {
+    "title": "Data sources & health",
+    "hint": "Three questions answered here: where the data comes from, when each source last refreshed successfully, and whether it can be trusted right now. A value is shown as 0 only when it was fetched successfully and every source was read.",
+    "refresh": "Refresh now",
+    "refreshing": "Refreshing…",
+    "loadError": "Failed to read data health: {{error}}",
+    "noAccounts": "No accounts yet. Add an account and configure its credential, and its data sources will be listed here.",
+    "remoteTitle": "Account data",
+    "localTitle": "Local logs",
+    "partialAccount": "Partial result",
+    "caps": "Sources: {{caps}}",
+    "overall": {
+      "ok": "All data is within its refresh period",
+      "attention": "Some data is stale or has no result yet",
+      "degraded": "Some sources cannot be read or failed to refresh"
+    },
+    "provider": {
+      "kimi": "Kimi",
+      "deepseek": "DeepSeek",
+      "glm": "GLM Coding Plan",
+      "unknown": "Unrecognized provider"
+    },
+    "source": {
+      "quota": "Official quota",
+      "monthly": "Web monthly total",
+      "balance": "Account balance",
+      "membership": "Membership level"
+    },
+    "state": {
+      "fresh": "Fresh",
+      "stale": "Stale",
+      "not_configured": "Not configured",
+      "never": "No result yet",
+      "unavailable": "Unavailable"
+    },
+    "error": {
+      "unauthorized": "Credential invalid or expired",
+      "timeout": "Request timed out",
+      "network": "Network unreachable",
+      "credential": "Local credential could not be read",
+      "service": "Server or response error"
+    },
+    "failedNote": "Last refresh failed ({{error}}); showing the last successful data",
+    "failedNoData": "Refresh failed ({{error}}); no data has been fetched yet",
+    "listSeparator": "; ",
+    "authExpired": "Web login expired — update the web credential",
+    "timeUnknown": "Data time unknown (from an older version's cache)",
+    "time": {
+      "justNow": "just now",
+      "secondsAgo": "{{n}}s ago",
+      "minutesAgo": "{{n}} min ago",
+      "hoursAgo": "{{n}} h ago",
+      "daysAgo": "{{n}} d ago"
+    },
+    "local": {
+      "scan": {
+        "never": "Not scanned",
+        "ok": "Complete",
+        "partial": "Partial result",
+        "empty": "No local logs"
+      },
+      "partialNote": "Some local sources could not be read this round: the local numbers below may be too low and are not a complete count.",
+      "lastScan": "Last scan {{time}}",
+      "neverScanned": "No scan has completed yet (starts after \"Refresh now\" or when the panel opens)",
+      "since": "Counting since {{time}}",
+      "kind": {
+        "kimi_cli": "Kimi CLI",
+        "wsl": "WSL",
+        "extra_dir": "Extra directory",
+        "claude_code": "Claude Code",
+        "codex": "Codex",
+        "opencode": "OpenCode",
+        "zcode": "ZCode"
+      },
+      "state": {
+        "ok": "OK",
+        "empty": "No logs",
+        "not_found": "Not installed",
+        "not_configured": "Not configured",
+        "unreachable": "Unreachable",
+        "timeout": "Timed out",
+        "ambiguous_pairing": "Pairing unresolved",
+        "read_error": "Read failed",
+        "idle": "Not running"
+      },
+      "lastEvent": "Last usage {{time}}",
+      "files": "{{n}} files",
+      "lines": "{{usage}} usage · {{non}} non-usage · {{dup}} duplicates",
+      "unrecognized": "{{n}} unrecognized",
+      "partialTails": "{{n}} being written",
+      "unassignedEvents": "{{n}} unassigned",
+      "notRead": "Not read this round; saved progress is kept and resumes next time",
+      "idleNote": "A WSL distro is not scanned while it is not running (so it is not woken up)"
+    },
+    "unassigned": {
+      "title": "Unassigned tokens (parsed successfully, but matched no configured account)",
+      "today": "Today",
+      "week": "Last 7 days",
+      "retained": "Last 30 days",
+      "eventsLabel": "Records",
+      "period": "Period {{start}} to {{end}}",
+      "empty": "No unassigned records in the period",
+      "untrusted": "Some sources were not read this round, so these numbers may be too low: \"—\" means it is unknown whether it is 0, \"≥\" means at least.",
+      "hint": "Common causes: the API key used in that tool is not registered under \"Accounts\" (it can be added as an extra key for that account), or the credential snapshot in the logs matches no existing account."
+    },
+    "lineKinds": {
+      "title": "Log line categories",
+      "usage": "Usage events",
+      "nonUsage": "Ordinary non-usage events (lines unrelated to consumption, e.g. session metadata)",
+      "unassignedEvents": "Parsed but not attributable to any account",
+      "partialTails": "Partial lines being written (an unfinished last line of a file)",
+      "duplicates": "Duplicates (the same event written more than once; deduplicated, not counted)",
+      "unrecognized": "Unrecognized logs",
+      "roundTotal": "This round {{round}} · total {{total}}",
+      "roundOnly": "This round {{round}}",
+      "totalOnly": "Total {{total}}",
+      "afterScan": "Shown after a scan",
+      "seeUnassigned": "See \"Unassigned tokens\" above",
+      "hint": "A partial line is resumed from the same point on the next scan, so nothing is lost; totals count from the start of the period."
+    },
+    "unrecognized": {
+      "invalid_json": "not valid JSON",
+      "missing_time": "missing time",
+      "missing_identity": "missing event identity",
+      "malformed": "malformed fields",
+      "none": "No unrecognized logs."
+    }
   },
   "membership": {
     "title": "Membership",
@@ -306,5 +436,31 @@
     "clear": "Clear",
     "saving": "Verifying…",
     "save": "Verify & save"
+  },
+  "usageHistory": {
+    "clearRelated": "Clear related session filter",
+    "workflow": "Workflow",
+    "child": "Child session",
+    "title": "Usage details",
+    "size": "History database size",
+    "sizeHint": "Includes SQLite sidecar files.",
+    "unknown": "Unknown",
+    "unassigned": "Unassigned",
+    "account": "Account",
+    "source": "Source",
+    "all": "All",
+    "from": "From",
+    "to": "To",
+    "back": "Back to sessions",
+    "own": "Session usage only",
+    "parent": "Parent session",
+    "invalidDates": "Choose an end date on or after the start date.",
+    "error": "Usage history could not be loaded.",
+    "empty": "No matching usage.",
+    "input": "Input",
+    "output": "Output",
+    "cache": "Cache read",
+    "previous": "Previous",
+    "next": "Next"
   }
 }

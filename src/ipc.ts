@@ -14,6 +14,7 @@ import type {
   AppSettings,
   CredentialStatus,
   DailyUsage,
+  DataHealth,
   DeepSeekBalance,
   DeviceLoginState,
   HistoryPoint,
@@ -21,12 +22,16 @@ import type {
   MonthlyInfo,
   PanelState,
   UpdateInfo,
+  UsageHistoryFilter,
+  UsageHistoryPage,
   WidgetState,
 } from "./types";
+import { mockDataHealth } from "./healthMock";
 
 /** 是否在 Tauri 运行时内（纯浏览器 vite dev 时为 false，走 mock 数据）。
  *  注意：Tauri v2 只在 withGlobalTauri=true 时注入 window.__TAURI__，
  *  恒定存在的是 __TAURI_INTERNALS__（IPC 初始化脚本注入），探测必须用它。 */
+
 export const isTauri = "__TAURI_INTERNALS__" in window;
 /** 与后端的预设白名单对应。 */
 export const BACKGROUND_PRESETS = ["night", "aurora", "violet", "ember", "glass"];
@@ -390,6 +395,8 @@ function mockLocalUsage(accountId: string): LocalUsageStats {
     // 演示：账号 1 给非空速率，其余账号无 step.end 数据为 null
     recent_output_tok_per_sec: accountId === "mock-acc-1" ? 12.5 : null,
     today_cache_hit_rate: mock.cacheRates?.[6] ?? null,
+    // 浏览器 mock 视为覆盖完整（真实值由后端按本轮扫描的来源状态给出）
+    measured: true,
   };
 }
 
@@ -397,6 +404,41 @@ function mockLocalUsage(accountId: string): LocalUsageStats {
 export async function getLocalUsage(accountId: string): Promise<LocalUsageStats> {
   if (!isTauri) return mockLocalUsage(accountId);
   return invoke<LocalUsageStats>("get_local_usage", { accountId });
+}
+
+// ============ 数据来源与健康状态 ============
+
+/**
+ * 获取「数据来源与健康状态」快照（设置页用）：各账号适用的来源与上次成功时间、
+ * 本地日志各来源的扫描状态、未归属与未识别汇总。不含路径、密钥或错误原文。
+ * 浏览器 mock 按 ?mock=health-partial / health-never / health-stale 切换场景
+ */
+export async function getDataHealth(): Promise<DataHealth> {
+  if (!isTauri) return mockDataHealth();
+  return invoke<DataHealth>("get_data_health");
+}
+
+/**
+ * 订阅本地扫描完成通知（local-usage-updated，无 payload）。
+ * v1.13.0 起刷新结果不再等本地扫描：扫描在 quota-updated 之后才结算出新结果时补发本事件，
+ * 面板据此重拉本地统计。返回反注册函数，供组件卸载时调用。
+ */
+export function onLocalUsageUpdated(cb: () => void): () => void {
+  if (!isTauri) {
+    // 浏览器 mock 没有后端推送，返回空的反注册函数
+    return () => {};
+  }
+  let unlisten: (() => void) | null = null;
+  // 与 onQuotaUpdated 相同的兜底：注册完成前卸载也能正确反注册
+  let cancelled = false;
+  listen("local-usage-updated", () => cb()).then((fn) => {
+    if (cancelled) fn();
+    else unlisten = fn;
+  });
+  return () => {
+    cancelled = true;
+    unlisten?.();
+  };
 }
 
 /**
@@ -1169,4 +1211,9 @@ export async function exportDiagnostics(): Promise<string> {
     return "C:\\Users\\demo\\AppData\\Roaming\\KimiCodeBar\\diagnostics-20260726-120000.txt";
   }
   return invoke<string>("export_diagnostics");
+}
+
+export function queryUsageHistory(filter: UsageHistoryFilter): Promise<UsageHistoryPage> {
+  if (!isTauri) return Promise.resolve({ sessions: [], calls: [], more: false });
+  return invoke("query_local_token_history", { filter });
 }

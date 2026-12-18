@@ -1,0 +1,23 @@
+{
+  "quota": {
+    "five_hour": {
+      "used": 123456.0,
+      "limit": 900000.0,
+      "remaining": 776544.0,
+      "reset_time": "2026-07-27T06:30:00Z",
+      "percent_remaining": 86.28
+    },
+    "booster": {
+      "enabled": true,
+      "balance_yuan": 42.5,
+      "monthly_charge_limit_enabled": true,
+      "monthly_charge_limit_yuan": 200.0,
+      "monthly_used_yuan": 37.5,
+      "topup_limit_yuan": 50.0
+    }
+  },
+  "fetched_at": 1785124800,
+  "monthly": null,
+  "monthly_expired": false,
+  "deepseek_balance": null
+}

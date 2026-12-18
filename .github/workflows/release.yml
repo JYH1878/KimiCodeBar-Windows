@@ -48,10 +48,32 @@ jobs:
           $ver = (Get-Content src-tauri/Cargo.toml | Select-String '^version = "(.+)"').Matches[0].Groups[1].Value
           Compress-Archive -Path "src-tauri/target/release/kimicodebar.exe" -DestinationPath "src-tauri/target/release/KimiCodeBar_${ver}_x64-portable.zip" -Force
 
+      # 记录安装包与主程序签名状态（SignPath 获批前预期 NotSigned；接入签名后必须为 Valid）
+      - name: 记录 EXE 签名状态
+        shell: pwsh
+        run: |
+          $ver = (Get-Content src-tauri/Cargo.toml | Select-String '^version = "(.+)"').Matches[0].Groups[1].Value
+          $setup = "src-tauri/target/release/bundle/nsis/KimiCodeBar_${ver}_x64-setup.exe"
+          Get-AuthenticodeSignature "src-tauri/target/release/kimicodebar.exe", $setup |
+            Select-Object Path, Status, StatusMessage | Format-List
+
+      # 对同次构建的最终文件名与字节生成 SHA256SUMS，并在上传前独立重算校验。
+      # 注意：接入代码签名后，必须先完成签名再运行本步，否则签名会改变文件字节使哈希失效。
+      - name: 生成并校验 SHA256SUMS
+        shell: pwsh
+        run: |
+          $ver = (Get-Content src-tauri/Cargo.toml | Select-String '^version = "(.+)"').Matches[0].Groups[1].Value
+          $setup = "src-tauri/target/release/bundle/nsis/KimiCodeBar_${ver}_x64-setup.exe"
+          $portable = "src-tauri/target/release/KimiCodeBar_${ver}_x64-portable.zip"
+          node scripts/release-checksums.mjs generate --version $ver --setup $setup --portable $portable --manifest src-tauri/target/release/SHA256SUMS
+          node scripts/release-checksums.mjs verify --version $ver --setup $setup --portable $portable --manifest src-tauri/target/release/SHA256SUMS
+
       # 显式 draft: true——softprops 默认 draft:false 会把 tauri-action 建的草稿直接发布，
       # 「核对草稿再 Publish」闸门会名存实亡（v1.2.1 踩过，2026-08-19）
-      - name: 上传便携版到 Release
+      - name: 上传便携版与 SHA256SUMS 到 Release
         uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3
         with:
-          files: src-tauri/target/release/KimiCodeBar_*_x64-portable.zip
+          files: |
+            src-tauri/target/release/KimiCodeBar_*_x64-portable.zip
+            src-tauri/target/release/SHA256SUMS
           draft: true

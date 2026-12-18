@@ -3,7 +3,9 @@
 
 use std::path::{Path, PathBuf};
 
-use super::{CodexTotals, UsageEvent};
+use super::lines::UnrecognizedKind;
+use super::state::CodexTotals;
+use super::{HarnessCounts, UsageEvent};
 
 /// 归属 key 采集：`auth.json` 的 OPENAI_API_KEY + `config.toml` 当前
 /// `model_provider` 段的 `experimental_bearer_token`（去重，任一匹配即归）。
@@ -44,59 +46,59 @@ fn push_key(keys: &mut Vec<String>, key: &str) {
     }
 }
 
-/// `sessions/` 递归（日期分区 YYYY/MM/DD）+ `archived_sessions/` 平铺，排序保证确定性
-pub(super) fn collect_files(codex_dir: &Path) -> Vec<PathBuf> {
-    let mut files = Vec::new();
-    collect_recursive(&codex_dir.join("sessions"), &mut files);
-    if let Ok(entries) = std::fs::read_dir(codex_dir.join("archived_sessions")) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_file() && path.extension().and_then(|e| e.to_str()) == Some("jsonl") {
-                files.push(path);
-            }
-        }
-    }
-    files.sort();
-    files
+/// `sessions/` 递归（日期分区 YYYY/MM/DD）+ `archived_sessions/` 递归，排序保证确定性
+#[cfg(test)]
+fn collect_files(root: &Path) -> Vec<PathBuf> {
+    discover(root).0
 }
 
-fn collect_recursive(dir: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Ok(file_type) = entry.file_type() else {
-            continue;
-        };
-        if file_type.is_dir() {
-            collect_recursive(&path, out);
-        } else if file_type.is_file() && path.extension().and_then(|e| e.to_str()) == Some("jsonl")
-        {
-            out.push(path);
-        }
-    }
+pub(super) fn discover(root: &Path) -> (Vec<PathBuf>, bool) {
+    super::engine::logs(
+        &[root.join("sessions"), root.join("archived_sessions")],
+        false,
+    )
 }
 
-/// 解析本批新行出账（文件级状态由父模块持有、跨扫描持久）：
+/// 解析本批新行出账（文件级状态由父模块持有、跨扫描持久；带行分类计数）：
 /// - `turn_context` 行刷新该文件当前模型（model 字段按日志原样保留，无则 "unknown"）；
 /// - `event_msg`/`token_count` 事件优先用 `info.last_token_usage`（单轮精确值，
-///   input+output+cached_input+reasoning_output 四字段求和）；缺失时用
+///   input+output，缓存与推理为子集）；缺失时用
 ///   `info.total_token_usage`（累计快照）按该文件上次累计差分（负差/重复快照 = 0）。
 ///
-/// 时间 = 顶层 timestamp（RFC3339）；零 token 事件不出（无计费意义）
-pub(super) fn settle_new_lines(
+/// 时间 = 顶层 timestamp（RFC3339）；零 token 事件不出（无计费意义）。行分类口径：
+/// - 不含 `event_msg` / `turn_context` 标记的行不解析，按普通非用量事件计（性能：全量
+///   首扫不为每行付 JSON 解析代价）；
+/// - `token_count` 不带 `info`（回合起始占位）或零 token → 普通非用量事件；
+/// - `token_count` 带用量但缺/坏 `timestamp` → 未识别日志（缺时间 / 字段损坏）。
+#[cfg(test)]
+pub(super) fn settle_new_lines_counted(
     lines: &[String],
     model: &mut Option<String>,
     totals: &mut CodexTotals,
-) -> Vec<UsageEvent> {
+) -> (Vec<UsageEvent>, HarnessCounts) {
+    settle_session(lines, model, totals, &mut Default::default())
+}
+
+pub(super) fn settle_session(
+    lines: &[String],
+    model: &mut Option<String>,
+    totals: &mut CodexTotals,
+    seen: &mut std::collections::HashMap<String, i64>,
+) -> (Vec<UsageEvent>, HarnessCounts) {
     let mut events = Vec::new();
+    let mut counts = HarnessCounts::default();
     for line in lines {
         // 快速预过滤：只关心 event_msg(token_count) 与 turn_context，其余行直接跳过
-        if !line.contains("\"event_msg\"") && !line.contains("\"turn_context\"") {
+        if !line.contains("session_meta")
+            && !line.contains("compacted")
+            && !line.contains("\"event_msg\"")
+            && !line.contains("\"turn_context\"")
+        {
+            counts.lines.non_usage += 1;
             continue;
         }
         let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+            counts.unrecognized(UnrecognizedKind::InvalidJson);
             continue;
         };
         match value
@@ -104,6 +106,32 @@ pub(super) fn settle_new_lines(
             .and_then(|v| v.as_str())
             .unwrap_or_default()
         {
+            "session_meta" => {
+                let meta = &value["payload"];
+                if let Some(id) = meta["id"].as_str().filter(|id| !id.is_empty()) {
+                    *totals = CodexTotals {
+                        session: Some(id.to_owned()),
+                        parent_session: meta["forked_from_id"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned),
+                        ..Default::default()
+                    };
+                    *model = None;
+                }
+                if meta["forked_from_id"].is_string() {
+                    totals.fork_start = meta["timestamp"]
+                        .as_str()
+                        .or_else(|| value["timestamp"].as_str())
+                        .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
+                        .map(|t| t.timestamp_millis());
+                }
+                counts.lines.non_usage += 1;
+            }
+            "compacted" => {
+                totals.compacted = true;
+                counts.lines.non_usage += 1;
+            }
             "turn_context" => {
                 if let Some(m) = value
                     .get("payload")
@@ -112,27 +140,84 @@ pub(super) fn settle_new_lines(
                 {
                     *model = Some(m.to_string());
                 }
+                counts.lines.non_usage += 1;
             }
             "event_msg" => {
                 let Some(payload) = value.get("payload") else {
+                    counts.lines.non_usage += 1;
                     continue;
                 };
+                if payload["type"] == "task_started"
+                    && totals.fork_start.is_some_and(|start| {
+                        payload["started_at"].as_i64().is_some_and(|ts| {
+                            // started_at has second precision. For an overlapping second,
+                            // require a child envelope or an already replayed baseline.
+                            let second = ts.saturating_mul(1000);
+                            second >= start
+                                || (second.div_euclid(1000) == start.div_euclid(1000)
+                                    && (totals.input > 0
+                                        || totals.output > 0
+                                        || value["timestamp"]
+                                            .as_str()
+                                            .and_then(|t| {
+                                                chrono::DateTime::parse_from_rfc3339(t).ok()
+                                            })
+                                            .is_some_and(|t| t.timestamp_millis() >= start)))
+                        })
+                    })
+                {
+                    totals.fork_start = None;
+                }
                 if payload.get("type").and_then(|v| v.as_str()) != Some("token_count") {
+                    counts.lines.non_usage += 1;
                     continue;
                 }
                 let Some(info) = payload.get("info").filter(|v| !v.is_null()) else {
+                    counts.lines.non_usage += 1;
                     continue;
                 };
-                let Some(ts_ms) = value
-                    .get("timestamp")
-                    .and_then(|v| v.as_str())
+                let timestamp = value.get("timestamp").and_then(|v| v.as_str());
+                let Some(ts_ms) = timestamp
                     .and_then(|t| chrono::DateTime::parse_from_rfc3339(t.trim()).ok())
                     .map(|dt| dt.timestamp_millis())
                 else {
+                    counts.unrecognized(if timestamp.is_none() {
+                        UnrecognizedKind::MissingTime
+                    } else {
+                        UnrecognizedKind::Malformed
+                    });
                     continue;
                 };
-                let tokens = read_tokens(info, totals);
-                if tokens > 0 {
+                let (tokens, input, output) = read_token_parts(info, totals);
+                if tokens > 0 && totals.fork_start.is_none() {
+                    totals.ordinal += 1;
+                    if let Some(session) = &totals.session {
+                        let key = serde_json::to_string(&(
+                            "codex",
+                            session,
+                            totals.ordinal,
+                            ts_ms,
+                            tokens,
+                        ))
+                        .unwrap();
+                        if seen.insert(key, ts_ms).is_some() {
+                            counts.lines.duplicates += 1;
+                            continue;
+                        }
+                    }
+                    let mut history = super::history::Identity::new(
+                        "codex",
+                        &super::history::fingerprint(&(totals.ordinal, ts_ms)),
+                        totals.session.as_deref(),
+                    );
+                    if let Some(session) = &history.session {
+                        history.key = super::history::fingerprint(&(session, &history.key));
+                    }
+                    history.set_parent(totals.parent_session.as_deref());
+                    history.input = Some(input);
+                    history.output = Some(output);
+                    history.cache = info["last_token_usage"]["cached_input_tokens"].as_u64();
+                    counts.lines.usage += 1;
                     events.push(UsageEvent {
                         ts_ms,
                         model: model.clone().unwrap_or_else(|| "unknown".to_string()),
@@ -140,37 +225,66 @@ pub(super) fn settle_new_lines(
                         // 缓存命中率只统计 Kimi wire 与 ZCode 通道；本通道（Codex）不参与：恒 0/0
                         cache_read: 0,
                         input_total: 0,
+                        history,
                     });
+                } else {
+                    // 零 token 事件不出（无计费意义）
+                    counts.lines.non_usage += 1;
                 }
             }
-            _ => {}
+            _ => counts.lines.non_usage += 1,
         }
     }
-    events
+    (events, counts)
 }
 
-/// 单个 token_count 事件的 tokens：优先 last_token_usage 四字段精确值；
-/// 否则 total_token_usage 三字段累计差分（差分基线按分量 max 推进，防快照回退重复计）
+/// 本批新行出账（测试专用：既有入口，只要事件）
+#[cfg(test)]
+pub(super) fn settle_new_lines(
+    lines: &[String],
+    model: &mut Option<String>,
+    totals: &mut CodexTotals,
+) -> Vec<UsageEvent> {
+    settle_new_lines_counted(lines, model, totals).0
+}
+
+/// 单个 token_count 事件的 tokens：优先 last_token_usage 输入与输出；
+/// 否则 total_token_usage 两字段累计差分（差分基线按分量 max 推进，防快照回退重复计）
+#[cfg(test)]
 fn read_tokens(info: &serde_json::Value, last: &mut CodexTotals) -> u64 {
-    if let Some(last_usage) = info.get("last_token_usage").filter(|v| !v.is_null()) {
-        let field = |name: &str| last_usage.get(name).and_then(|v| v.as_u64()).unwrap_or(0);
-        return field("input_tokens")
-            + field("output_tokens")
-            + field("cached_input_tokens")
-            + field("reasoning_output_tokens");
+    read_token_parts(info, last).0
+}
+
+fn read_token_parts(info: &serde_json::Value, last: &mut CodexTotals) -> (u64, u64, u64) {
+    let field = |group: &str, key: &str| info.get(group)?.get(key)?.as_u64();
+    let input = field("last_token_usage", "input_tokens");
+    let output = field("last_token_usage", "output_tokens");
+    let ti = field("total_token_usage", "input_tokens");
+    let to = field("total_token_usage", "output_tokens");
+    // A compaction marker can be followed by either a continuing or a reset counter.
+    if let (Some(i), Some(o)) = (ti, to) {
+        if (last.compacted && (i < last.input || o < last.output))
+            || (i == 0 && o == 0 && input.is_none() && output.is_none())
+        {
+            last.input = 0;
+            last.output = 0;
+        }
+        last.compacted = false;
     }
-    let Some(total) = info.get("total_token_usage").filter(|v| !v.is_null()) else {
-        return 0;
-    };
-    let field = |name: &str| total.get(name).and_then(|v| v.as_u64()).unwrap_or(0);
     let current = CodexTotals {
-        input: field("input_tokens"),
-        cached: field("cached_input_tokens"),
-        output: field("output_tokens"),
+        input: ti.unwrap_or_else(|| last.input.saturating_add(input.unwrap_or(0))),
+        output: to.unwrap_or_else(|| last.output.saturating_add(output.unwrap_or(0))),
+        ..Default::default()
     };
     let delta = current.diff(last);
+    let di = current.input.saturating_sub(last.input);
+    let dout = current.output.saturating_sub(last.output);
     last.merge_max(&current);
-    delta
+    if delta == 0 && ti.is_some() && to.is_some() {
+        return (0, 0, 0);
+    }
+    let (input, output) = (input.unwrap_or(di), output.unwrap_or(dout));
+    (input.saturating_add(output), input, output)
 }
 
 #[cfg(test)]
@@ -229,12 +343,51 @@ mod tests {
     }
 
     #[test]
+    fn continuing_total_after_compaction_and_explicit_zero_reset() {
+        let mut totals = CodexTotals::default();
+        let snapshot =
+            |i| serde_json::json!({"total_token_usage":{"input_tokens":i,"output_tokens":0}});
+        assert_eq!(read_tokens(&snapshot(100), &mut totals), 100);
+        totals.compacted = true;
+        assert_eq!(read_tokens(&snapshot(120), &mut totals), 20);
+        assert_eq!(read_tokens(&snapshot(0), &mut totals), 0);
+        assert_eq!(read_tokens(&snapshot(5), &mut totals), 5);
+    }
+
+    #[test]
+    fn partial_last_duplicate_and_compaction() {
+        let mut totals = CodexTotals::default();
+        let mut model = None;
+        let line = |info: serde_json::Value| {
+            serde_json::json!({"type":"event_msg","timestamp":"2026-07-27T02:00:00Z","payload":{"type":"token_count","info":info}}).to_string()
+        };
+        let first = line(
+            serde_json::json!({"last_token_usage":{"input_tokens":100},"total_token_usage":{"input_tokens":100,"output_tokens":10}}),
+        );
+        let reset =
+            line(serde_json::json!({"total_token_usage":{"input_tokens":5,"output_tokens":1}}));
+        let events = settle_new_lines(
+            &[
+                first.clone(),
+                first,
+                r#"{"type":"compacted"}"#.into(),
+                reset,
+            ],
+            &mut model,
+            &mut totals,
+        );
+        assert_eq!(
+            events.iter().map(|e| e.tokens).collect::<Vec<_>>(),
+            [110, 6]
+        );
+    }
+    #[test]
     fn settle_prefers_last_token_usage_exact_values() {
         let mut model = None;
         let mut totals = CodexTotals::default();
         let lines = vec![
             turn_context_line("gpt-5.4-codex"),
-            // last_token_usage：3+150+500+40 = 693
+            // last_token_usage：3+150 = 153
             token_count_line(
                 "2026-05-01T10:00:01.000Z",
                 Some(&[
@@ -253,7 +406,7 @@ mod tests {
         ];
         let events = settle_new_lines(&lines, &mut model, &mut totals);
         assert_eq!(events.len(), 1);
-        assert_eq!(events[0].tokens, 693);
+        assert_eq!(events[0].tokens, 153);
         assert_eq!(events[0].model, "gpt-5.4-codex");
         assert_eq!(
             events[0].ts_ms,
@@ -279,7 +432,7 @@ mod tests {
         )];
         let events = settle_new_lines(&lines, &mut model, &mut totals);
         assert_eq!(events.len(), 1);
-        assert_eq!(events[0].tokens, 160);
+        assert_eq!(events[0].tokens, 150);
         assert_eq!(events[0].model, "unknown");
 
         // 快照推进到 120/10/80：差分 = 20 + 0 + 30 = 50

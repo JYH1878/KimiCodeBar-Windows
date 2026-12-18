@@ -1,0 +1,7 @@
+{
+  "points": [
+    { "t": 1784014800, "weekly": 69.5, "five_hour": 40.0, "monthly": 16.0 },
+    { "t": 1784018400, "weekly": 69.9, "five_hour": 45.5, "monthly": 16.1 },
+    { "t": 1784022000, "weekly": 70.0, "five_hour": 49.0, "monthly": 16.12 }
+  ]
+}

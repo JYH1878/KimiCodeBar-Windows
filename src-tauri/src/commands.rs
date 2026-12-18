@@ -1,32 +1,39 @@
-//! Tauri 命令层与刷新编排（bin 侧）：面板状态组装、防重入刷新、托盘/事件联动。
+//! Tauri 命令层（bin 侧）：面板状态组装、账号与设置命令、托盘/事件联动。
 //!
-//! 多账号：一轮 `do_refresh` 遍历全部账号（单航班锁保护整轮），各账号独立存
-//! 配额/月度/错误快照；`quota-updated` 事件 payload 为含 accounts 数组的 PanelState。
+//! 多账号：一轮 `do_refresh`（编排与分派见 `refresh.rs`）刷新全部账号（单航班锁保护
+//! 整轮），各账号独立存配额/月度/错误快照；`quota-updated` 事件 payload 为含
+//! accounts 数组的 PanelState。
 //!
-//! 前端契约（`src/types.ts`）：`get_panel_state()` / `refresh_now()` → PanelState。
+//! 前端契约（`src/types.ts`）：`get_panel_state()` / `refresh_now()` → PanelState；
+//! `get_data_health()` → DataHealth（数据来源与健康状态）。
 
-use std::collections::BTreeMap;
+#[cfg(test)]
+mod contract_fixtures;
+#[cfg(all(test, feature = "native-probe"))]
+mod native_probe_tests;
+mod refresh;
+
 use std::collections::HashMap;
 use std::sync::Mutex;
 
 use kimicodebar::creds;
-use kimicodebar::deepseek::client::DeepSeekClient;
 use kimicodebar::deepseek::models::DeepSeekBalance;
-use kimicodebar::glm::client::GlmClient;
+use kimicodebar::health::{build_health, AccountInput, DataHealth, SourceInput};
 use kimicodebar::history;
-use kimicodebar::kimi::client::KimiClient;
 use kimicodebar::kimi::oauth;
 use kimicodebar::kimi::web::{self, MonthlyInfo, WebError};
-use kimicodebar::quota::{deepseek_needs_low_warning, needs_low_warning, KimiQuota, QuotaError};
-use kimicodebar::storage::{self, Account, CachedQuota};
+use kimicodebar::provider::{ErrorCategory, Provider};
+use kimicodebar::quota::{deepseek_needs_low_warning, needs_low_warning, KimiQuota};
+use kimicodebar::storage::{self, Account};
 use kimicodebar::update;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, State, WebviewWindow};
 use tauri_plugin_autostart::ManagerExt;
 use tokio::sync::watch;
 
-use crate::tray;
 use kimicodebar::i18n;
+pub(crate) use refresh::do_refresh;
+use refresh::{MonthlyOutcome, WEB_ACCESS_CACHE, WEB_ACCESS_TOKEN_TTL_SECS};
 
 /// 面板距上次成功刷新超过该秒数，再次显示时触发后台刷新
 const STALE_SECS: i64 = 60;
@@ -338,14 +345,21 @@ struct AccountRuntime {
     /// 最近一次错误信息（配额刷新失败；成功为 None）
     error: Option<String>,
     quota_fetch: QuotaFetchStatus,
+    /// 配额 / 余额失败的类别（健康页展示用；与 error 同时迁移，成功为 None）
+    error_category: Option<ErrorCategory>,
     /// 最近一次成功刷新（配额, epoch 秒）
     last_quota: Option<(KimiQuota, i64)>,
     /// 最近一次成功的 usages 原始响应（超 20KB 截断）与时间戳；诊断导出用
     last_raw_response: Option<(String, i64)>,
     /// 最近一次成功的月度总量
     monthly: Option<MonthlyInfo>,
+    /// 月度上次成功时间（epoch 秒）；随缓存落盘、启动预热恢复。健康页据此判断
+    /// 月度数据的新鲜 / 陈旧（v1.12.0 的缓存顶层 fetched_at 是配额的时间，不能代用）
+    monthly_fetched_at: Option<i64>,
     /// 月度数据获取失败原因（如网页登录态过期）；成功为 None
     monthly_error: Option<String>,
+    /// 月度失败的类别（健康页展示用；与 monthly_error 同时迁移，成功 / 主动清除为 None）
+    monthly_error_category: Option<ErrorCategory>,
     /// 月度过期标记：网页登录态失效（401）后置位，重新授权成功才清除；
     /// 随缓存落盘、启动预热恢复（文案由标记派生，见 MONTHLY_EXPIRED_MESSAGE）
     monthly_expired: bool,
@@ -383,16 +397,17 @@ impl AppState {
         let mut accounts = HashMap::new();
         for account in &settings.accounts {
             let cache = storage::load_cache(&account.id);
+            // 过期标记跨重启恢复：类别同样是「鉴权失效」
+            let expired = cache.as_ref().is_some_and(|c| c.monthly_expired);
             let runtime = AccountRuntime {
                 last_quota: cache.as_ref().map(|c| (c.quota.clone(), c.fetched_at)),
                 // 月度数据随配额缓存一并预热；过期标记同步恢复并派生提示文案
                 // （refresh_token 失效后旧数据 + "请到设置页更新"跨重启保留）
                 monthly: cache.as_ref().and_then(|c| c.monthly.clone()),
-                monthly_error: cache
-                    .as_ref()
-                    .filter(|c| c.monthly_expired)
-                    .map(|_| MONTHLY_EXPIRED_MESSAGE.to_string()),
-                monthly_expired: cache.as_ref().is_some_and(|c| c.monthly_expired),
+                monthly_fetched_at: cache.as_ref().and_then(|c| c.monthly_fetched_at),
+                monthly_error: expired.then(|| MONTHLY_EXPIRED_MESSAGE.to_string()),
+                monthly_error_category: expired.then_some(ErrorCategory::Unauthorized),
+                monthly_expired: expired,
                 // DeepSeek 余额同缓存预热（断网/未刷新也能展示）
                 last_balance: cache
                     .as_ref()
@@ -452,13 +467,16 @@ impl AppState {
             // 条目不存在也要创建并递增：代次挂在运行时条目上，先落地新代次
             let runtime = inner.accounts.entry(account_id.to_string()).or_default();
             runtime.monthly = None;
+            runtime.monthly_fetched_at = None;
             runtime.monthly_error = None;
+            runtime.monthly_error_category = None;
             runtime.monthly_expired = false;
             runtime.monthly_epoch += 1;
         }
         // 缓存里有月度字段才重写（quota / deepseek_balance 等其余字段原样保留）
         if let Some(mut cache) = storage::load_cache(account_id) {
             cache.monthly = None;
+            cache.monthly_fetched_at = None;
             cache.monthly_expired = false;
             if let Err(e) = storage::save_cache(account_id, &cache) {
                 tracing::warn!("清除月度缓存失败（账号 {account_id}）: {e}");
@@ -484,242 +502,112 @@ impl AppState {
             })
             .collect()
     }
-}
 
-/// 单账号一轮刷新的收集产物（do_refresh 应用阶段消费）
-struct AccountOutcomes {
-    account_id: String,
-    /// 配额 / 余额结局
-    outcome: FetchOutcome,
-    /// 发起月度请求前的月度代次快照（防主动清除后被在途结果复活）
-    monthly_epoch: u64,
-    monthly_outcome: MonthlyOutcome,
-    /// 网页端补拉的会员等级
-    membership_level: Option<String>,
-}
-
-/// 刷新主流程（轮询 / 托盘菜单"刷新" / 面板显示时共用）：一轮刷新全部账号。
-/// 单航班合并：并发调用排队等在途刷新完成，各自拿到完整新状态；
-/// 每个账号 45s 兜底超时，保证 loading 永远不会被永久置位。
-pub async fn do_refresh(app: &AppHandle) -> PanelState {
-    let state = app.state::<AppState>();
-
-    let _permit = state.refresh_lock.lock().await;
-
-    let accounts = storage::load_settings().unwrap_or_default().accounts;
-    tracing::info!("开始刷新配额（{} 个账号）", accounts.len());
-    {
-        let mut inner = state.inner.lock().unwrap();
-        inner.loading = true;
-    }
-    if !total_silence()
-        && app
-            .get_webview_window(crate::widget::WIDGET_LABEL)
-            .is_some()
-    {
-        crate::widget::emit_widget_state(app, &state.snapshot());
-    }
-
-    // 逐账号拉取（配额 + 月度 + 会员等级）：任何环节挂起都不能把 loading 永久置位
-    let mut outcomes: Vec<AccountOutcomes> = Vec::new();
-    for account in &accounts {
-        // 任何环节挂起（网络 / 系统凭证服务）都不能把 loading 永久置位
-        let outcome = match tokio::time::timeout(
-            std::time::Duration::from_secs(45),
-            fetch_with_credential(account),
+    /// 「数据来源与健康状态」快照（设置页用）：每个账号适用哪些来源、各自上次成功
+    /// 时间与失败类别，加上本地扫描的健康汇总。只读内存快照与「凭证是否已配置」，
+    /// 不发网络请求、不触发扫描
+    pub fn data_health(&self) -> DataHealth {
+        let settings = storage::load_settings().unwrap_or_default();
+        let inner = self.inner.lock().unwrap();
+        data_health_with(
+            &inner,
+            &settings,
+            kimicodebar::local_usage::health(),
+            now_unix(),
+            &credential_configured,
         )
-        .await
-        {
-            Ok(outcome) => outcome,
-            Err(_) => FetchOutcome::Failed("请求超时，请检查网络".to_string()),
-        };
-        // 月度代次快照：必须在发起月度请求前记录（锁内短读，无 await 持锁）——
-        // 联网期间用户可能点清除（clear_monthly_state 递增代次并清空三态），
-        // 应用结果时对不上即整单丢弃，旧数据不得复活
-        let monthly_epoch = {
-            let inner = state.inner.lock().unwrap();
-            inner
-                .accounts
-                .get(&account.id)
-                .map(|rt| rt.monthly_epoch)
-                .unwrap_or(0)
-        };
-        // 月度总量（网页 token）：拿到配额后无论成败都继续尝试；
-        // 非 Kimi 账号（DeepSeek / GLM）无月度概念，直接跳过（GOAL 拍板）
-        let monthly_outcome = if account.provider != "kimi" {
-            MonthlyOutcome::NoToken
-        } else {
-            fetch_monthly(&account.id).await
-        };
-        // 会员等级：2026-09 上游 usages 响应不再携带 user.membership，等级改由
-        // 网页端 GetSubscription 补；仅 Kimi 账号且本次配额未带回等级时才多发一请求
-        let quota_has_level =
-            matches!(&outcome, FetchOutcome::Success(p) if p.0.membership_level.is_some());
-        let membership_level = if account.provider != "kimi" || quota_has_level {
-            None
-        } else {
-            fetch_web_membership_level(&account.id).await
-        };
-        outcomes.push(AccountOutcomes {
-            account_id: account.id.clone(),
-            outcome,
-            monthly_epoch,
-            monthly_outcome,
-            membership_level,
-        });
     }
+}
 
-    let mut any_quota_success = false;
-    let panel = {
-        let mut inner = state.inner.lock().unwrap();
-        // 所有分支必须先复位 loading（NoCredential 曾漏掉这行导致永久卡死）
-        inner.loading = false;
-        for result in outcomes {
-            let AccountOutcomes {
-                account_id,
-                outcome,
-                monthly_epoch,
-                monthly_outcome,
-                membership_level,
-            } = result;
-            let runtime = inner.accounts.entry(account_id.clone()).or_default();
-            runtime.quota_fetch = outcome.status();
-            let quota_success = matches!(outcome, FetchOutcome::Success(..));
-            let balance_success = matches!(outcome, FetchOutcome::DeepSeekSuccess(..));
-            match outcome {
-                // 当前登录方式无凭证：若另一种方式有凭证（用户刚切了方式），给引导文案；
-                // 完全没有凭证则 error=None，面板该页显示未配置引导
-                FetchOutcome::NoCredential => {
-                    runtime.error = if has_any_credential(&account_id) {
-                        Some("当前登录方式未配置凭证，请到设置页配置或切换".to_string())
-                    } else {
-                        None
-                    };
-                }
-                // 成功：清错误、更新 last_quota 与原始响应（缓存在下方统一落盘）
-                FetchOutcome::Success(payload) => {
-                    let (quota, fetched_at, raw) = *payload;
-                    runtime.error = None;
-                    runtime.last_raw_response = Some((truncate_raw_body(raw), fetched_at));
-                    runtime.last_quota = Some((quota, fetched_at));
-                }
-                // DeepSeek 余额成功：清错误、更新 last_balance（无原始响应/配额概念）
-                FetchOutcome::DeepSeekSuccess(payload) => {
-                    let (balance, fetched_at) = *payload;
-                    runtime.error = None;
-                    runtime.last_balance = Some((balance, fetched_at));
-                }
-                // 失败：保留旧缓存数据，仅记错误（错误类型与文案已在 fetch_with_credential 记 warn）
-                FetchOutcome::Failed(message) | FetchOutcome::Unreachable(message) => {
-                    runtime.error = Some(message);
-                }
-            }
+/// 健康页要问的两种凭证
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CredentialKind {
+    /// 配额 / 余额用的凭证（按当前登录方式）
+    Quota,
+    /// 月度总量用的网页凭证
+    Web,
+}
 
-            // 会员等级回填：usages 已不下发，以网页端 GetSubscription 结果为准
-            // （Some 才覆盖；配额失败时写到沿用的旧配额上，等级是账号级语义）
-            if let Some(level) = membership_level {
-                if let Some((q, _)) = runtime.last_quota.as_mut() {
-                    q.membership_level = Some(level);
-                }
-            }
-
-            // 月度结果：先过代次闸门再按矩阵迁移（apply_monthly_checked）；
-            // 落盘触发条件只认实际生效的结果——过时结果既不迁移状态、
-            // 也不得作为 monthly_success / monthly_expired_entered 写回缓存
-            let (monthly_success, monthly_expired_entered) =
-                apply_monthly_checked(runtime, monthly_epoch, monthly_outcome);
-
-            // 配额或月度或余额任一成功、或本轮月度进入过期态：把最新内存态落盘到
-            // 该账号的 cache-<id>.json（月度/余额挂在配额缓存上；配额失败但月度成功时
-            // 沿用旧配额数据，fetched_at 不变；DeepSeek 账号无配额，以空配额占位、
-            // 余额落盘供断网显示）
-            if quota_success || monthly_success || balance_success || monthly_expired_entered {
-                let fetched_at = runtime
-                    .last_quota
-                    .as_ref()
-                    // 空占位不算配额：DeepSeek 账号顶层时间取余额刷新时间，
-                    // 否则缓存顶层 fetched_at 抄占位值自锁死、重启后又被预热回内存
-                    .filter(|(q, _)| !quota_is_placeholder(q))
-                    .map(|(_, t)| *t)
-                    .or_else(|| runtime.last_balance.as_ref().map(|(_, t)| *t));
-                if let Some(fetched_at) = fetched_at {
-                    let _ = storage::save_cache(
-                        &account_id,
-                        &CachedQuota {
-                            quota: runtime
-                                .last_quota
-                                .clone()
-                                .map(|(q, _)| q)
-                                .unwrap_or_default(),
-                            fetched_at,
-                            monthly: runtime.monthly.clone(),
-                            monthly_expired: runtime.monthly_expired,
-                            deepseek_balance: runtime.last_balance.clone().map(|(b, _)| b),
-                        },
-                    );
-                }
-            }
-
-            // 配额刷新成功：给该账号追加一条历史采样（用量趋势图数据，纯事实不预测）。
-            // DeepSeek 账号不写历史（GOAL 拍板，本次无趋势图）；GLM 账号复用 Success 结局，
-            // 与 Kimi 一样写历史。
-            // 月度取本轮最终值（失败沿用旧值，未配置为 None）；t 用本轮成功时刻。
-            // 历史是派生数据，读写失败只记日志，不影响刷新主流程
-            if quota_success {
-                any_quota_success = true;
-                if let Some((quota, fetched_at)) = &runtime.last_quota {
-                    let mut store = history::HistoryStore::load(&account_id);
-                    store.append(history::sample_point(
-                        quota,
-                        runtime.monthly.as_ref(),
-                        *fetched_at,
-                    ));
-                    if let Err(e) = store.save(&account_id) {
-                        tracing::warn!("保存用量历史失败: {e}");
-                    }
-                }
-            }
-        }
-
-        assemble_panel_state(&inner)
-    };
-    if !total_silence() {
-        crate::widget::emit_widget_state(app, &panel);
+/// 该账号当前登录方式下凭证是否可用（健康页「未配置」判定，不发请求）：
+/// 显式选了方式就只看那一种；没选（或值不认识）时任一方式有凭证即可——
+/// 与 `creds::get_active_token` 挑凭证的规则逐条一致
+fn active_login_configured(account: &Account) -> bool {
+    match account.login_method.as_deref() {
+        Some("api_key") => matches!(creds::load_api_key(&account.id), Ok(Some(_))),
+        Some("oauth") => matches!(oauth::load_credentials(&account.id), Ok(Some(_))),
+        _ => has_any_credential(&account.id),
     }
+}
 
-    // 本地扫描在 quota-updated 广播前 await 完成：fire-and-forget 时前端收到广播
-    // 立刻补拉会撞 180s 节流拿到上一轮缓存（自动刷新慢一整拍）。
-    // 扫描自带节流与增量续读，开销可忽略；派生数据，失败不影响刷新主流程。
-    // 必须在锁块外：inner 的 MutexGuard 不能跨 await
-    if any_quota_success {
-        tracing::info!("配额已更新");
-        let _ = tokio::task::spawn_blocking(kimicodebar::local_usage::scan).await;
+/// 网页凭证（refresh_token 或旧 kimi-auth，月度总量用）是否已配置
+fn web_token_configured(account_id: &str) -> bool {
+    // 新旧体系任一配置都算"已配置"
+    matches!(creds::load_web_token(account_id), Ok(Some(_)))
+        || matches!(creds::load_web_refresh_token(account_id), Ok(Some(_)))
+}
+
+fn credential_configured(account: &Account, kind: CredentialKind) -> bool {
+    match kind {
+        CredentialKind::Quota => active_login_configured(account),
+        CredentialKind::Web => web_token_configured(&account.id),
     }
+}
 
-    // 更新托盘（图标 + tooltip 摘要）：任一账号低额即变红，tooltip 取最差账号摘要。
-    // tooltip 文案语言随设置现读现解析，与 assemble_panel_state 的"设置现读"语义一致
-    if total_silence() {
-        tracing::info!(
-            "KCB_TOTAL_SILENCE=1：本轮跳过 tray 更新与 quota-updated emit（网络与落盘照常）"
-        );
-    } else {
-        let lang = i18n::resolve(
-            storage::load_settings()
-                .unwrap_or_default()
-                .language
-                .as_deref(),
-        );
-        tray::update_tray_state(
-            app,
-            any_low_warning(&panel),
-            worst_account_tooltip(&panel, lang),
-        );
-
-        // 通知前端状态已变化
-        let _ = app.emit("quota-updated", &panel);
-    }
-
-    panel
+/// 健康快照组装实现（凭证是否已配置入参化，纯函数便于单测）：
+/// 每个账号按能力表列出适用来源；逐来源给出上次成功时间 / 失败类别 / 鉴权是否过期。
+/// 「上次成功」只认真正的数据：DeepSeek 账号的空配额占位不算，改看余额时间
+fn data_health_with(
+    inner: &Inner,
+    settings: &storage::Settings,
+    local: kimicodebar::local_usage::ScanHealth,
+    now: i64,
+    credential: &dyn Fn(&Account, CredentialKind) -> bool,
+) -> DataHealth {
+    let accounts = settings
+        .accounts
+        .iter()
+        .map(|account| {
+            let runtime = inner.accounts.get(&account.id);
+            let provider = Provider::of(account);
+            let quota = runtime.and_then(|rt| rt.last_quota.as_ref());
+            let balance = runtime.and_then(|rt| rt.last_balance.as_ref());
+            let monthly = runtime.and_then(|rt| rt.monthly.as_ref());
+            AccountInput {
+                account_id: account.id.clone(),
+                account_name: account.name.clone(),
+                provider,
+                quota: SourceInput {
+                    configured: credential(account, CredentialKind::Quota),
+                    has_data: quota.is_some() || balance.is_some(),
+                    last_success_at: quota
+                        .filter(|(q, _)| !quota_is_placeholder(q))
+                        .map(|(_, at)| *at)
+                        .or_else(|| balance.map(|(_, at)| *at)),
+                    error: runtime.and_then(|rt| rt.error_category),
+                    auth_expired: false,
+                },
+                // 没有月度来源的提供商不列这一项
+                monthly: provider.caps().monthly.then(|| SourceInput {
+                    configured: credential(account, CredentialKind::Web),
+                    has_data: monthly.is_some(),
+                    last_success_at: runtime.and_then(|rt| rt.monthly_fetched_at),
+                    error: runtime.and_then(|rt| rt.monthly_error_category),
+                    auth_expired: runtime.is_some_and(|rt| rt.monthly_expired),
+                }),
+            }
+        })
+        .collect();
+    let remote_fresh_secs = i64::try_from(settings.refresh_interval_secs()).unwrap_or(i64::MAX);
+    // 本地来源的周期：扫描由每次刷新顺带触发，且不快于 180 秒节流
+    let local_fresh_secs = kimicodebar::local_usage::SCAN_THROTTLE_SECS.max(remote_fresh_secs);
+    build_health(
+        accounts,
+        local,
+        now,
+        remote_fresh_secs,
+        local_fresh_secs,
+        inner.loading,
+    )
 }
 
 /// 面板即将由隐藏变显示时调用：任一账号无缓存或数据陈旧（>60s）则后台刷新；
@@ -781,6 +669,22 @@ fn check_update_if_stale(app: &AppHandle) {
 #[tauri::command]
 pub fn get_panel_state(state: State<'_, AppState>) -> PanelState {
     state.snapshot()
+}
+
+/// 「数据来源与健康状态」快照（设置页用；契约见 src/types.ts 的 DataHealth）。
+/// 异步命令：读凭证管理器与落盘状态不占主线程
+#[tauri::command]
+pub async fn get_data_health(app: AppHandle) -> DataHealth {
+    let mut health = app.state::<AppState>().data_health();
+    health.history_bytes = kimicodebar::local_usage::history::size();
+    health
+}
+
+#[tauri::command]
+pub async fn query_local_token_history(
+    filter: kimicodebar::local_usage::history::HistoryFilter,
+) -> Result<kimicodebar::local_usage::history::HistoryPage, String> {
+    kimicodebar::local_usage::history::query(filter)
 }
 
 /// 前端实测的面板内容高度（逻辑像素）：记忆到 AppState（show 时 fit 用它做基准），
@@ -1219,12 +1123,13 @@ pub fn delete_account(app: AppHandle, account_id: String) -> Result<(), String> 
         }
     }
 
+    let history_result = kimicodebar::local_usage::erase_account_history(&account_id);
     kimicodebar::accounts::purge_account_data(&account_id);
     // 进程内的网页 access_token 缓存同样按账号收敛，不留残留
     WEB_ACCESS_CACHE.lock().unwrap().remove(&account_id);
     app.state::<AppState>().remove_account_runtime(&account_id);
     emit_snapshot(&app);
-    Ok(())
+    history_result
 }
 
 /// 切换该账号的登录方式（"api_key" / "oauth"；其他值视为未显式选择）
@@ -1350,9 +1255,7 @@ pub fn get_credential_status(account_id: String) -> CredentialStatus {
         // 按登记顺序脱敏（额外 key 只参与本地消耗归属，绝不出网）
         api_key_extra_masked: extra_keys.iter().map(|k| mask_api_key(k)).collect(),
         oauth_configured: matches!(oauth::load_credentials(&account_id), Ok(Some(_))),
-        // 新旧体系任一配置都算"已配置"（web_token=kimi-auth / web_refresh_token）
-        web_token_configured: matches!(creds::load_web_token(&account_id), Ok(Some(_)))
-            || matches!(creds::load_web_refresh_token(&account_id), Ok(Some(_))),
+        web_token_configured: web_token_configured(&account_id),
     }
 }
 
@@ -1795,43 +1698,6 @@ async fn run_device_login(
     }
 }
 
-/// 单次单账号配额刷新的结局
-enum FetchOutcome {
-    /// 未配置任何凭证
-    NoCredential,
-    /// 拉取成功（配额, epoch 秒, usages 原始响应）；装箱避免撑大枚举
-    Success(Box<(KimiQuota, i64, String)>),
-    /// DeepSeek 余额拉取成功（余额, epoch 秒）
-    DeepSeekSuccess(Box<(DeepSeekBalance, i64)>),
-    /// 拉取失败（面向用户的中文错误）
-    Failed(String),
-    /// 请求传输失败（含凭证续期请求）；独立于 API 拒绝和本地凭证错误。
-    Unreachable(String),
-}
-
-impl FetchOutcome {
-    fn status(&self) -> QuotaFetchStatus {
-        match self {
-            Self::NoCredential => QuotaFetchStatus::Unfetched,
-            Self::Success(_) | Self::DeepSeekSuccess(_) => QuotaFetchStatus::Live,
-            Self::Failed(_) => QuotaFetchStatus::Failed,
-            Self::Unreachable(_) => QuotaFetchStatus::Unreachable,
-        }
-    }
-}
-
-/// 单账号月度刷新的四种结局（独立于配额刷新结果处理）
-enum MonthlyOutcome {
-    /// 未配置网页 token（新旧体系均无）
-    NoToken,
-    /// 拉取成功
-    Success(MonthlyInfo),
-    /// 网页登录态失效（401/403）：保留旧数据，提示更新
-    Unauthorized,
-    /// 其他失败（网络/解析/keyring）：保留旧数据
-    Failed,
-}
-
 /// 月度过期提示文案（刷新迁移与启动预热恢复共用同一来源）
 const MONTHLY_EXPIRED_MESSAGE: &str = "网页登录态已过期，请到设置页更新";
 
@@ -1856,7 +1722,7 @@ fn apply_monthly_outcome(
         MonthlyOutcome::NoToken => (monthly, monthly_error, monthly_expired),
         MonthlyOutcome::Success(info) => (Some(info), None, false),
         MonthlyOutcome::Unauthorized => (monthly, Some(MONTHLY_EXPIRED_MESSAGE.to_string()), true),
-        MonthlyOutcome::Failed => (
+        MonthlyOutcome::Failed(_) => (
             monthly,
             Some("月度数据刷新失败".to_string()),
             monthly_expired,
@@ -1864,13 +1730,15 @@ fn apply_monthly_outcome(
     }
 }
 
-/// 应用月度结局到运行时快照（do_refresh 应用阶段调用），返回缓存落盘的触发
+/// 应用月度结局到运行时快照（刷新的应用阶段调用），返回缓存落盘的触发
 /// 标志 `(monthly_success, monthly_expired_entered)`——只有实际生效的结果才能
-/// 作为落盘条件。`recorded_epoch` 是发起月度请求前记录的代次（见 do_refresh）。
+/// 作为落盘条件。`recorded_epoch` 是发起月度请求前记录的代次（见 refresh.rs）。
+/// 成功时间与错误类别随三态一起迁移：过时的结果走不到这里，不得改写它们
 fn apply_monthly_checked(
     runtime: &mut AccountRuntime,
     recorded_epoch: u64,
     outcome: MonthlyOutcome,
+    now: i64,
 ) -> (bool, bool) {
     // 代次闸门：发起月度请求后发生过主动清除（clear_monthly_state 已递增代次
     // 并清空三态）→ 整单旧结果丢弃——不迁移状态、不产生任何落盘触发条件
@@ -1879,6 +1747,10 @@ fn apply_monthly_checked(
     }
     let success = matches!(outcome, MonthlyOutcome::Success(..));
     let expired_entered = matches!(outcome, MonthlyOutcome::Unauthorized);
+    runtime.monthly_error_category = outcome.error_category();
+    if success {
+        runtime.monthly_fetched_at = Some(now);
+    }
     let (monthly, monthly_error, monthly_expired) = apply_monthly_outcome(
         runtime.monthly.take(),
         runtime.monthly_error.take(),
@@ -1889,266 +1761,6 @@ fn apply_monthly_checked(
     runtime.monthly_error = monthly_error;
     runtime.monthly_expired = monthly_expired;
     (success, expired_entered)
-}
-
-/// 网页 access_token 提前续期余量（秒）：剩余有效期小于该值视为临期
-const WEB_REFRESH_MARGIN_SECS: i64 = 300;
-/// access_token 兜底有效期（秒）：JWT 解不出 exp 时按新体系 15 分钟估算
-const WEB_ACCESS_TOKEN_TTL_SECS: i64 = 15 * 60;
-/// 进程内网页 access_token 缓存：账号 id → (access_token, expires_at 秒)。
-/// BTreeMap::new 是 const，可直接静态初始化（无新依赖）。
-/// refresh_token 轮换后的新值由调用方负责落盘（见 fetch_monthly_with_refresh）。
-static WEB_ACCESS_CACHE: Mutex<BTreeMap<String, (String, i64)>> = Mutex::new(BTreeMap::new());
-
-/// 缓存命中（纯函数便于单测）：存在且剩余有效期大于续期余量才可用
-fn web_cache_fresh<'a>(
-    cache: &'a BTreeMap<String, (String, i64)>,
-    account_id: &str,
-    now: i64,
-) -> Option<&'a str> {
-    cache
-        .get(account_id)
-        .filter(|(_, exp)| *exp - now > WEB_REFRESH_MARGIN_SECS)
-        .map(|(token, _)| token.as_str())
-}
-
-/// 缓存兜底（纯函数）：未过期即可用（续期失败时的网络抖动场景）
-fn web_cache_stale<'a>(
-    cache: &'a BTreeMap<String, (String, i64)>,
-    account_id: &str,
-    now: i64,
-) -> Option<&'a str> {
-    cache
-        .get(account_id)
-        .filter(|(_, exp)| *exp > now)
-        .map(|(token, _)| token.as_str())
-}
-
-/// 取该账号的网页 token 并拉取月度总量；未配置 token → NoToken。
-///
-/// 新鉴权体系（refresh_token）优先：进程内按账号缓存 access_token，临期自动调
-/// RefreshToken 续期并把轮换后的新 refresh_token 落盘（轮换制丢旧即失效）；
-/// 旧体系（kimi-auth，未过期仍可作 Bearer 用）作为兼容路径保留。
-async fn fetch_monthly(account_id: &str) -> MonthlyOutcome {
-    if let Ok(Some(refresh_token)) = creds::load_web_refresh_token(account_id) {
-        return fetch_monthly_with_refresh(account_id, &refresh_token).await;
-    }
-    let token = match creds::load_web_token(account_id) {
-        Ok(Some(token)) => token,
-        Ok(None) => return MonthlyOutcome::NoToken,
-        Err(_) => return MonthlyOutcome::Failed,
-    };
-    match web::fetch_subscription_stats(&token).await {
-        Ok(info) => MonthlyOutcome::Success(info),
-        Err(WebError::Unauthorized) => MonthlyOutcome::Unauthorized,
-        Err(_) => MonthlyOutcome::Failed,
-    }
-}
-
-/// 新鉴权体系月度刷新：access_token 未临期直接用缓存，否则续期后查询。
-async fn fetch_monthly_with_refresh(account_id: &str, refresh_token: &str) -> MonthlyOutcome {
-    let now = now_unix();
-    let access_token = match web_access_token(account_id, refresh_token, now).await {
-        Ok(token) => token,
-        Err(MonthlyOutcome::Unauthorized) => {
-            // refresh_token 已失效：清掉本地凭证，下次引导重新粘贴
-            tracing::warn!("网页 refresh_token 已失效，已清除本地凭证（账号 {account_id}）");
-            let _ = creds::clear_web_refresh_token(account_id);
-            return MonthlyOutcome::Unauthorized;
-        }
-        Err(other) => return other,
-    };
-
-    match web::fetch_subscription_stats(&access_token).await {
-        Ok(info) => MonthlyOutcome::Success(info),
-        // access_token 已过期（缓存判定后提前失效等罕见情况）：清该账号缓存，
-        // 用当前 refresh_token 再续一次；仍 401 则判 refresh_token 失效
-        Err(WebError::Unauthorized) => {
-            WEB_ACCESS_CACHE.lock().unwrap().remove(account_id);
-            match web_access_token(account_id, refresh_token, now_unix()).await {
-                Ok(token) => match web::fetch_subscription_stats(&token).await {
-                    Ok(info) => MonthlyOutcome::Success(info),
-                    Err(WebError::Unauthorized) => {
-                        tracing::warn!(
-                            "网页 refresh_token 已失效，已清除本地凭证（账号 {account_id}）"
-                        );
-                        let _ = creds::clear_web_refresh_token(account_id);
-                        MonthlyOutcome::Unauthorized
-                    }
-                    Err(_) => MonthlyOutcome::Failed,
-                },
-                Err(MonthlyOutcome::Unauthorized) => {
-                    let _ = creds::clear_web_refresh_token(account_id);
-                    MonthlyOutcome::Unauthorized
-                }
-                Err(other) => other,
-            }
-        }
-        Err(_) => MonthlyOutcome::Failed,
-    }
-}
-
-/// 取该账号的会员等级（网页端 GetSubscription）：复用月度同一套网页会话
-/// （refresh_token 优先、access_token 进程内缓存、轮换落盘都在 web_access_token 里）。
-/// 无网页凭证或任何失败 → None：等级缺失不影响配额/月度主流程。
-async fn fetch_web_membership_level(account_id: &str) -> Option<String> {
-    if let Ok(Some(refresh_token)) = creds::load_web_refresh_token(account_id) {
-        return match web_access_token(account_id, &refresh_token, now_unix()).await {
-            Ok(token) => web::fetch_membership_level(&token).await,
-            Err(_) => None,
-        };
-    }
-    // 旧体系 kimi-auth token（未过期仍可作 Bearer 用）兼容路径
-    match creds::load_web_token(account_id) {
-        Ok(Some(token)) => web::fetch_membership_level(&token).await,
-        _ => None,
-    }
-}
-
-/// 取该账号可用的网页 access_token：缓存未临期直接复用，否则调 RefreshToken 续期。
-/// 续期成功后把轮换的新 refresh_token 落盘（丢旧即失效）。
-async fn web_access_token(
-    account_id: &str,
-    refresh_token: &str,
-    now: i64,
-) -> Result<String, MonthlyOutcome> {
-    let cached = {
-        let cache = WEB_ACCESS_CACHE.lock().unwrap();
-        web_cache_fresh(&cache, account_id, now).map(str::to_string)
-    };
-    if let Some(token) = cached {
-        return Ok(token);
-    }
-
-    match web::refresh_access_token(refresh_token).await {
-        Ok(session) => {
-            // 轮换后的新 refresh_token 必须落盘，否则旧值失效后无法再续期
-            if let Err(e) = creds::save_web_refresh_token(account_id, &session.refresh_token) {
-                tracing::warn!("保存轮换后的 refresh_token 失败: {e}");
-            }
-            let exp =
-                web::jwt_exp_secs(&session.access_token).unwrap_or(now + WEB_ACCESS_TOKEN_TTL_SECS);
-            WEB_ACCESS_CACHE
-                .lock()
-                .unwrap()
-                .insert(account_id.to_string(), (session.access_token.clone(), exp));
-            // 续期成功留痕（严禁记录 token 本身），便于诊断"自动续期是否在跑"
-            tracing::info!("网页 access_token 续期成功（账号 {account_id}）");
-            Ok(session.access_token)
-        }
-        Err(WebError::Unauthorized) => {
-            WEB_ACCESS_CACHE.lock().unwrap().remove(account_id);
-            Err(MonthlyOutcome::Unauthorized)
-        }
-        // 网络/解析失败：若缓存里还有未过期的 access_token 可先用（网络抖动场景）
-        Err(_) => {
-            let stale = {
-                let cache = WEB_ACCESS_CACHE.lock().unwrap();
-                web_cache_stale(&cache, account_id, now).map(str::to_string)
-            };
-            match stale {
-                Some(token) => Ok(token),
-                _ => Err(MonthlyOutcome::Failed),
-            }
-        }
-    }
-}
-
-/// 取该账号 token 并拉取配额；失败分支记 warn（错误类型与文案，严禁记录 token）
-async fn fetch_with_credential(account: &Account) -> FetchOutcome {
-    let token = match creds::get_active_token(account).await {
-        Ok(Some((_, token))) => token,
-        Ok(None) => return FetchOutcome::NoCredential,
-        Err(e) => {
-            tracing::warn!("配额刷新失败（账号 {}）: 读取凭证失败: {e}", account.id);
-            return if matches!(&e, creds::CredError::OAuth(oauth::OAuthError::Http(_))) {
-                FetchOutcome::Unreachable(e.to_string())
-            } else {
-                FetchOutcome::Failed(e.to_string())
-            };
-        }
-    };
-    // DeepSeek 账号走余额接口（Kimi 逻辑零改动，下方原样）
-    if account.is_deepseek() {
-        return match DeepSeekClient::new().fetch_balance(&token).await {
-            Ok(balance) => FetchOutcome::DeepSeekSuccess(Box::new((balance, now_unix()))),
-            Err(QuotaError::Unauthorized) => {
-                tracing::warn!(
-                    "余额刷新失败（账号 {}）: 凭证无效或已过期 (Unauthorized)",
-                    account.id
-                );
-                FetchOutcome::Failed("凭证无效或已过期，请在设置中重新配置".to_string())
-            }
-            Err(QuotaError::Http(e)) => {
-                tracing::warn!("余额刷新失败（账号 {}）: 网络错误: {e}", account.id);
-                FetchOutcome::Unreachable("网络错误，展示缓存数据".to_string())
-            }
-            // Parse / Api（含 429 限流）：展示原始错误文本
-            Err(other) => {
-                tracing::warn!("余额刷新失败（账号 {}）: {other}", account.id);
-                FetchOutcome::Failed(other.to_string())
-            }
-        };
-    }
-    // GLM 账号走套餐额度接口，产出映射进 KimiQuota 契约（five_hour/weekly/membership_level），
-    // 成功结局复用 FetchOutcome::Success：下游与 Kimi 配额全链同构
-    // （写缓存、写历史采样、低额判定、5h 重置提醒），只跳过月度拉取（无此接口）
-    if account.is_glm() {
-        return match GlmClient::new()
-            .fetch_quota_with_raw(&token, account.glm_team_params())
-            .await
-        {
-            Ok((quota, raw)) => FetchOutcome::Success(Box::new((quota, now_unix(), raw))),
-            Err(QuotaError::Unauthorized) => {
-                tracing::warn!(
-                    "GLM 额度刷新失败（账号 {}）: 凭证无效或已过期 (Unauthorized)",
-                    account.id
-                );
-                FetchOutcome::Failed("凭证无效或已过期，请在设置中重新配置".to_string())
-            }
-            Err(QuotaError::Http(e)) => {
-                tracing::warn!("GLM 额度刷新失败（账号 {}）: 网络错误: {e}", account.id);
-                FetchOutcome::Unreachable("网络错误，展示缓存数据".to_string())
-            }
-            // Parse / Api（含 429 限流）：展示原始错误文本
-            Err(other) => {
-                tracing::warn!("GLM 额度刷新失败（账号 {}）: {other}", account.id);
-                FetchOutcome::Failed(other.to_string())
-            }
-        };
-    }
-    match KimiClient::new().fetch_quota_with_raw(&token).await {
-        Ok((quota, raw)) => FetchOutcome::Success(Box::new((quota, now_unix(), raw))),
-        Err(QuotaError::Unauthorized) => {
-            tracing::warn!(
-                "配额刷新失败（账号 {}）: 凭证无效或已过期 (Unauthorized)",
-                account.id
-            );
-            FetchOutcome::Failed("凭证无效或已过期，请在设置中重新配置".to_string())
-        }
-        Err(QuotaError::Http(e)) => {
-            tracing::warn!("配额刷新失败（账号 {}）: 网络错误: {e}", account.id);
-            FetchOutcome::Unreachable("网络错误，展示缓存数据".to_string())
-        }
-        // Parse / Api：展示原始错误文本
-        Err(other) => {
-            tracing::warn!("配额刷新失败（账号 {}）: {other}", account.id);
-            FetchOutcome::Failed(other.to_string())
-        }
-    }
-}
-
-/// usages 原始响应内存截断：按 char 边界截到 20KB 内（诊断导出用）
-fn truncate_raw_body(mut body: String) -> String {
-    const MAX: usize = crate::diagnostics::MAX_RAW_BODY_LEN;
-    if body.len() > MAX {
-        let mut end = MAX;
-        while !body.is_char_boundary(end) {
-            end -= 1;
-        }
-        body.truncate(end);
-    }
-    body
 }
 
 /// 由内存态 + 当前设置/凭证组装 PanelState
@@ -2301,8 +1913,13 @@ fn now_unix() -> i64 {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::collections::BTreeMap;
+
     use kimicodebar::quota::{QuotaDetail, TotalQuotaInfo};
+    use kimicodebar::storage::CachedQuota;
+
+    use super::refresh::{web_cache_fresh, web_cache_stale};
+    use super::*;
 
     // ---- API Key 校验 ----
 
@@ -2476,6 +2093,7 @@ mod tests {
             "id-1".to_string(),
             AccountRuntime {
                 error: None,
+                error_category: None,
                 quota_fetch: QuotaFetchStatus::Live,
                 last_quota: Some((quota_with_weekly(87.0), 1_900_000_000)),
                 last_raw_response: Some(("raw".to_string(), 1_900_000_000)),
@@ -2486,6 +2104,8 @@ mod tests {
                     reset_time: None,
                 }),
                 monthly_error: None,
+                monthly_fetched_at: None,
+                monthly_error_category: None,
                 monthly_expired: false,
                 monthly_epoch: 0,
                 last_balance: None,
@@ -2496,11 +2116,14 @@ mod tests {
             "id-2".to_string(),
             AccountRuntime {
                 error: Some("凭证无效或已过期，请在设置中重新配置".to_string()),
+                error_category: Some(ErrorCategory::Unauthorized),
                 quota_fetch: QuotaFetchStatus::Failed,
                 last_quota: Some((quota_with_weekly(5.0), 1_899_000_000)),
                 last_raw_response: None,
                 monthly: None,
                 monthly_error: Some("月度数据刷新失败".to_string()),
+                monthly_fetched_at: None,
+                monthly_error_category: None,
                 monthly_expired: false,
                 monthly_epoch: 0,
                 last_balance: None,
@@ -2667,14 +2290,19 @@ mod tests {
             Some(monthly_info(74.21)),
             Some("网页登录态已过期，请到设置页更新".to_string()),
             true,
-            MonthlyOutcome::Failed,
+            MonthlyOutcome::Failed(ErrorCategory::Network),
         );
         assert!((m.unwrap().total_pct - 74.21).abs() < 1e-9);
         assert_eq!(e.as_deref(), Some("月度数据刷新失败"));
         assert!(x, "普通失败不得清除过期标记");
 
         // 未过期态下的普通失败：标记保持 false
-        let (_, _, x2) = apply_monthly_outcome(None, None, false, MonthlyOutcome::Failed);
+        let (_, _, x2) = apply_monthly_outcome(
+            None,
+            None,
+            false,
+            MonthlyOutcome::Failed(ErrorCategory::Service),
+        );
         assert!(!x2);
     }
 
@@ -3244,12 +2872,13 @@ mod tests {
     //
     // 以下测试改动 KIMICODEBAR_CONFIG_DIR / KIMICODEBAR_KEYRING_SERVICE（进程级全局
     // 状态），须持锁串行。本锁为 bin 测试进程内私有：lib 测试在另一进程跑，互不相干；
-    // bin 侧其余测试均不碰这两个环境变量
-    static EXTRA_KEY_ENV_LOCK: Mutex<()> = Mutex::new(());
+    // bin 侧其余测试均不碰这两个环境变量。
+    // 刷新编排的测试（refresh/tests.rs）复用同一把锁与同一套隔离环境
+    pub(super) static EXTRA_KEY_ENV_LOCK: Mutex<()> = Mutex::new(());
 
     /// 独立临时配置目录（落地含给定账号的 settings.json）+ 独立 keyring service，
     /// 绝不碰真实 %APPDATA% 与生产凭据；返回 (配置目录, service 名)
-    fn setup_extra_key_env(accounts: Vec<Account>) -> (std::path::PathBuf, String) {
+    pub(super) fn setup_extra_key_env(accounts: Vec<Account>) -> (std::path::PathBuf, String) {
         let dir = std::env::temp_dir().join(format!(
             "kimicodebar-extra-key-test-{}",
             uuid::Uuid::new_v4()
@@ -3266,7 +2895,11 @@ mod tests {
         (dir, service)
     }
 
-    fn cleanup_extra_key_env(dir: &std::path::Path, service: &str, account_ids: &[&str]) {
+    pub(super) fn cleanup_extra_key_env(
+        dir: &std::path::Path,
+        service: &str,
+        account_ids: &[&str],
+    ) {
         // 先清 keyring 测试条目（趁 service 环境变量还在），再撤环境变量与临时目录
         for id in account_ids {
             for slot in ["api_key", "api_key_extra"] {
@@ -3302,6 +2935,7 @@ mod tests {
                 }),
                 monthly_expired: true,
                 deepseek_balance: None,
+                monthly_fetched_at: None,
             },
         )
         .unwrap();
@@ -3381,6 +3015,7 @@ mod tests {
                 monthly: Some(monthly_info(74.21)),
                 monthly_expired: false,
                 deepseek_balance: None,
+                monthly_fetched_at: None,
             },
         )
         .unwrap();
@@ -3402,7 +3037,12 @@ mod tests {
         let (monthly_success, monthly_expired_entered) = {
             let mut inner = state.inner.lock().unwrap();
             let rt = inner.accounts.get_mut(&acc_id).unwrap();
-            apply_monthly_checked(rt, epoch, MonthlyOutcome::Success(monthly_info(74.21)))
+            apply_monthly_checked(
+                rt,
+                epoch,
+                MonthlyOutcome::Success(monthly_info(74.21)),
+                now_unix(),
+            )
         };
         assert!(
             !monthly_success,
@@ -3422,6 +3062,7 @@ mod tests {
                     monthly: rt.monthly.clone(),
                     monthly_expired: rt.monthly_expired,
                     deepseek_balance: None,
+                    monthly_fetched_at: None,
                 },
             );
         }
@@ -3431,7 +3072,7 @@ mod tests {
             let mut inner = state.inner.lock().unwrap();
             let epoch_next = inner.accounts.get(&acc_id).unwrap().monthly_epoch;
             let rt = inner.accounts.get_mut(&acc_id).unwrap();
-            apply_monthly_checked(rt, epoch_next, MonthlyOutcome::NoToken);
+            apply_monthly_checked(rt, epoch_next, MonthlyOutcome::NoToken, now_unix());
         }
 
         // 最终：内存三空
@@ -3486,7 +3127,7 @@ mod tests {
         let (monthly_success, monthly_expired_entered) = {
             let mut inner = state.inner.lock().unwrap();
             let rt = inner.accounts.get_mut(&acc_id).unwrap();
-            apply_monthly_checked(rt, epoch, MonthlyOutcome::Unauthorized)
+            apply_monthly_checked(rt, epoch, MonthlyOutcome::Unauthorized, now_unix())
         };
         assert!(!monthly_success);
         assert!(
@@ -3521,7 +3162,12 @@ mod tests {
             let mut inner = state.inner.lock().unwrap();
             let epoch = inner.accounts.get(&acc_id).unwrap().monthly_epoch;
             let rt = inner.accounts.get_mut(&acc_id).unwrap();
-            apply_monthly_checked(rt, epoch, MonthlyOutcome::Success(monthly_info(31.4)))
+            apply_monthly_checked(
+                rt,
+                epoch,
+                MonthlyOutcome::Success(monthly_info(31.4)),
+                now_unix(),
+            )
         };
         assert!(success, "无清除时 Success 必须生效（落盘触发）");
         assert!(!expired_entered);
@@ -3536,7 +3182,7 @@ mod tests {
             let mut inner = state.inner.lock().unwrap();
             let epoch = inner.accounts.get(&acc_id).unwrap().monthly_epoch;
             let rt = inner.accounts.get_mut(&acc_id).unwrap();
-            apply_monthly_checked(rt, epoch, MonthlyOutcome::Unauthorized)
+            apply_monthly_checked(rt, epoch, MonthlyOutcome::Unauthorized, now_unix())
         };
         assert!(!success2);
         assert!(expired_entered2, "同代次 Unauthorized 必须生效");
@@ -3578,14 +3224,24 @@ mod tests {
         let (success_a, _) = {
             let mut inner = state.inner.lock().unwrap();
             let rt = inner.accounts.get_mut("acc-a").unwrap();
-            apply_monthly_checked(rt, epoch_a, MonthlyOutcome::Success(monthly_info(50.0)))
+            apply_monthly_checked(
+                rt,
+                epoch_a,
+                MonthlyOutcome::Success(monthly_info(50.0)),
+                now_unix(),
+            )
         };
         assert!(!success_a, "A 的过时结果必须丢弃");
         // B 的正常 Success：生效
         let (success_b, _) = {
             let mut inner = state.inner.lock().unwrap();
             let rt = inner.accounts.get_mut("acc-b").unwrap();
-            apply_monthly_checked(rt, epoch_b, MonthlyOutcome::Success(monthly_info(60.0)))
+            apply_monthly_checked(
+                rt,
+                epoch_b,
+                MonthlyOutcome::Success(monthly_info(60.0)),
+                now_unix(),
+            )
         };
         assert!(success_b, "B 的正常结果不得因 A 的清除被丢弃");
 
@@ -3635,6 +3291,7 @@ mod tests {
                 monthly: Some(monthly_info(74.21)),
                 monthly_expired: false,
                 deepseek_balance: None,
+                monthly_fetched_at: None,
             },
         )
         .unwrap();
@@ -4111,5 +3768,176 @@ mod tests {
             corrected_window_position((9999, 9999, 651, 701), &areas, Some(primary)),
             Some(((1920 - 651) / 2, (1040 - 701) / 2))
         );
+    }
+
+    // ---- 数据来源与健康状态 ----
+
+    /// 健康快照：能力表决定列哪些来源；每个来源按「上次成功时间 / 失败类别 / 凭证是否
+    /// 已配置」给出状态。DeepSeek 的空配额占位不算数据，改看余额时间
+    #[test]
+    fn data_health_lists_sources_by_caps_with_state_and_age() {
+        use kimicodebar::health::HealthState;
+        use kimicodebar::local_usage::ScanHealth;
+
+        let now = 1_800_000_000;
+        let accounts = vec![
+            account("k-1", "Kimi 号"),
+            deepseek_account("d-1", "DS 号"),
+            glm_account("g-1", "GLM 号"),
+        ];
+        let settings = settings_with_accounts(accounts, 20.0);
+        let mut inner = Inner {
+            loading: true,
+            ..Inner::default()
+        };
+        // Kimi：配额 10 秒前成功；月度 1 小时前成功、登录态已过期
+        inner.accounts.insert(
+            "k-1".to_string(),
+            AccountRuntime {
+                last_quota: Some((quota_with_weekly(87.0), now - 10)),
+                monthly: Some(monthly_info(31.4)),
+                monthly_fetched_at: Some(now - 3600),
+                monthly_error_category: Some(ErrorCategory::Unauthorized),
+                monthly_expired: true,
+                ..Default::default()
+            },
+        );
+        // DeepSeek：只有空配额占位（时间很旧）+ 余额 5 秒前成功
+        inner.accounts.insert(
+            "d-1".to_string(),
+            AccountRuntime {
+                last_quota: Some((KimiQuota::default(), now - 999_999)),
+                last_balance: Some((deepseek_balance(true, 3.2), now - 5)),
+                ..Default::default()
+            },
+        );
+        // GLM：凭证被拒、从未成功
+        inner.accounts.insert(
+            "g-1".to_string(),
+            AccountRuntime {
+                error_category: Some(ErrorCategory::Unauthorized),
+                quota_fetch: QuotaFetchStatus::Failed,
+                ..Default::default()
+            },
+        );
+        // Kimi 号与 GLM 号配了配额凭证、DeepSeek 号没有；没有任何账号配网页凭证
+        let health = data_health_with(
+            &inner,
+            &settings,
+            ScanHealth {
+                last_scan_at: Some(now - 30),
+                ..Default::default()
+            },
+            now,
+            &|account, kind| {
+                matches!(account.id.as_str(), "k-1" | "g-1") && kind == CredentialKind::Quota
+            },
+        );
+
+        // 阈值复用既有周期：远端 = 自动刷新间隔（默认 5 分钟）；本地 = max(180 秒, 间隔)
+        assert_eq!(health.now, now);
+        assert!(health.loading);
+        assert_eq!(health.remote_fresh_secs, 300);
+        assert_eq!(health.local_fresh_secs, 300);
+        assert_eq!(health.local_state, HealthState::Fresh);
+
+        let kimi = &health.accounts[0];
+        assert_eq!(kimi.account_name, "Kimi 号");
+        assert_eq!(kimi.provider, Provider::Kimi);
+        assert_eq!(kimi.quota.state, HealthState::Fresh);
+        assert_eq!(kimi.quota.age_secs, Some(10));
+        assert_eq!(kimi.quota.error, None);
+        let monthly = kimi.monthly.as_ref().expect("Kimi 有月度来源");
+        // 没配网页凭证但手上有旧数据：按年龄算陈旧，不说「未配置」
+        assert_eq!(monthly.state, HealthState::Stale);
+        assert_eq!(monthly.last_success_at, Some(now - 3600));
+        assert_eq!(monthly.age_secs, Some(3600));
+        assert_eq!(monthly.error, Some(ErrorCategory::Unauthorized));
+        assert!(monthly.auth_expired);
+
+        let deepseek = &health.accounts[1];
+        assert_eq!(deepseek.provider, Provider::DeepSeek);
+        assert!(deepseek.monthly.is_none(), "DeepSeek 没有月度来源，不列");
+        assert_eq!(
+            deepseek.quota.last_success_at,
+            Some(now - 5),
+            "空配额占位不算数据，看余额时间"
+        );
+        assert_eq!(deepseek.quota.state, HealthState::Fresh);
+
+        let glm = &health.accounts[2];
+        assert!(glm.monthly.is_none());
+        assert_eq!(glm.quota.state, HealthState::Unavailable);
+        assert_eq!(
+            glm.quota.error,
+            Some(ErrorCategory::Unauthorized),
+            "失败类别透出，原始错误文案不出健康页"
+        );
+        assert_eq!(
+            glm.quota.last_success_at, None,
+            "从未成功的来源没有时间，也不得编一个"
+        );
+
+        // 序列化形态（契约见 types.ts）：类别与状态都是 snake_case，不含错误原文
+        let json = serde_json::to_value(&health).unwrap();
+        assert_eq!(json["accounts"][0]["provider"], "kimi");
+        assert_eq!(json["accounts"][0]["monthly"]["state"], "stale");
+        assert_eq!(json["accounts"][0]["monthly"]["auth_expired"], true);
+        assert_eq!(json["accounts"][1]["quota"]["state"], "fresh");
+        assert_eq!(json["accounts"][1]["monthly"], serde_json::Value::Null);
+        assert_eq!(json["accounts"][2]["quota"]["state"], "unavailable");
+        assert_eq!(
+            json["accounts"][2]["quota"]["last_success_at"],
+            serde_json::Value::Null
+        );
+        assert!(json.to_string().find("凭证无效或已过期").is_none());
+    }
+
+    /// 老用户升级：v1.12.0 的缓存没有月度成功时间。预热后健康页按「有数据、年龄未知」
+    /// 报陈旧，不能说成从未成功；配额时间照常可用
+    #[test]
+    fn data_health_reads_v1120_cache_without_monthly_time() {
+        use kimicodebar::health::HealthState;
+        use kimicodebar::local_usage::ScanHealth;
+
+        let _guard = EXTRA_KEY_ENV_LOCK.lock().unwrap();
+        let acc = account("acc-legacy", "老账号");
+        let acc_id = acc.id.clone();
+        let (dir, service) = setup_extra_key_env(vec![acc]);
+        // v1.12.0 的 cache-<id>.json 形状：没有 monthly_fetched_at 字段
+        std::fs::write(
+            dir.join(format!("cache-{acc_id}.json")),
+            serde_json::json!({
+                "quota": quota_with_weekly(87.0),
+                "fetched_at": 1_700_000_000,
+                "monthly": { "total_pct": 31.4, "kimi_pct": 30.0, "code_pct": 1.4 },
+                "monthly_expired": false
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let state = AppState::new();
+        let health = {
+            let settings = storage::load_settings().unwrap();
+            let inner = state.inner.lock().unwrap();
+            data_health_with(
+                &inner,
+                &settings,
+                ScanHealth::default(),
+                1_700_000_100,
+                &|_, _| true,
+            )
+        };
+        let legacy = &health.accounts[0];
+        assert_eq!(legacy.quota.state, HealthState::Fresh);
+        assert_eq!(legacy.quota.last_success_at, Some(1_700_000_000));
+        let monthly = legacy.monthly.as_ref().unwrap();
+        assert_eq!(monthly.state, HealthState::Stale, "有数据、年龄未知 → 陈旧");
+        assert_eq!(monthly.last_success_at, None, "不得拿配额时间冒充月度时间");
+        assert_eq!(monthly.age_secs, None);
+        assert_eq!(health.local_state, HealthState::Never, "还没扫描过");
+
+        cleanup_extra_key_env(&dir, &service, &[&acc_id]);
     }
 }

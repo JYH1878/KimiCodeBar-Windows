@@ -347,6 +347,11 @@ pub struct CachedQuota {
     /// DeepSeek 余额缓存（仅 provider=deepseek 的账号有值）；旧版缓存文件无此字段，向后兼容
     #[serde(default)]
     pub deepseek_balance: Option<crate::deepseek::models::DeepSeekBalance>,
+    /// 月度总量上次成功时间（epoch 秒）：与顶层 fetched_at（配额 / 余额的成功时间）
+    /// 各记各的。旧版缓存文件无此字段按 None 读回（健康页据此判月度数据年龄）；
+    /// 不下发时省略，旧版本程序读到带此字段的文件也只是忽略
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monthly_fetched_at: Option<i64>,
 }
 
 /// 读取设置：文件不存在 → 默认；损坏 → 默认；其他 IO 错误 → Err。
@@ -831,6 +836,7 @@ mod tests {
             monthly: None,
             monthly_expired: false,
             deepseek_balance: None,
+            monthly_fetched_at: None,
         };
         save_cache(acc, &cache).unwrap();
         assert!(dir.join("cache-acc-cache.json").exists());
@@ -852,6 +858,7 @@ mod tests {
                 monthly: None,
                 monthly_expired: false,
                 deepseek_balance: None,
+                monthly_fetched_at: None,
             },
         )
         .unwrap();
@@ -908,6 +915,7 @@ mod tests {
                 monthly: Some(monthly),
                 monthly_expired: false,
                 deepseek_balance: None,
+                monthly_fetched_at: None,
             },
         )
         .unwrap();
@@ -947,6 +955,7 @@ mod tests {
                 monthly: loaded.monthly.clone(),
                 monthly_expired: true,
                 deepseek_balance: None,
+                monthly_fetched_at: None,
             },
         )
         .unwrap();
@@ -966,6 +975,7 @@ mod tests {
                 monthly: None,
                 monthly_expired: false,
                 deepseek_balance: None,
+                monthly_fetched_at: None,
             },
         )
         .unwrap();
@@ -1171,6 +1181,7 @@ mod tests {
                 monthly: None,
                 monthly_expired: false,
                 deepseek_balance: Some(balance),
+                monthly_fetched_at: None,
             },
         )
         .unwrap();

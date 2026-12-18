@@ -72,6 +72,16 @@ Requirements: Windows 10 1809+ / Windows 11; WebView2 Runtime (preinstalled on W
 
 > Windows SmartScreen may warn on first run (the app is not yet code-signed — a common situation for open-source software): click "More info" → "Run anyway".
 
+### Download verification
+
+Every release ships `SHA256SUMS` covering the NSIS installer and portable zip built in the same run:
+
+- **PowerShell (built-in)**: run `Get-FileHash .\KimiCodeBar_1.14.0_x64-setup.exe -Algorithm SHA256` in your download folder and compare the 64-character hash (case-insensitive) with the matching line in `SHA256SUMS`.
+- **Git Bash / WSL**: place the downloaded package(s) and `SHA256SUMS` in the same folder and run `sha256sum -c --ignore-missing SHA256SUMS`; each verified file prints `OK`.
+- **Repository script**: `node scripts/release-checksums.mjs verify --dir <download-dir> --file KimiCodeBar_1.14.0_x64-setup.exe` (omit `--file` to verify both the installer and portable zip).
+
+SHA-256 checks download integrity against the release manifest. Authenticode code signing is pending SignPath approval — see [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md).
+
 ## Usage
 
 ### First-time setup (choose one)
@@ -124,7 +134,7 @@ No. All credentials and settings stay on your machine (API key in Windows Creden
 
 ## Build from source
 
-Prerequisites: [Rust](https://rustup.rs/) (1.77+), [Node.js](https://nodejs.org/) (18+)
+Prerequisites: [Rust](https://rustup.rs/) (1.77+), [Node.js](https://nodejs.org/) (18+; **frontend tests require Node 24.15+** — the locked `jsdom` 31 requires ≥24.15 on the Node 24 line; CI uses Node 24)
 
 ```bash
 git clone https://github.com/JYH1878/KimiCodeBar-Windows.git
@@ -138,6 +148,9 @@ npx tauri build       # NSIS installer + portable exe (src-tauri/target/release/
 Run tests:
 
 ```bash
+npm run lint          # ESLint
+npm test              # Vitest: React components + real IPC wrappers + Rust serialization contract fixtures
+npm run build         # tsc type check + vite build
 cd src-tauri && cargo test
 ```
 
@@ -153,10 +166,10 @@ cd src-tauri && cargo test
 
 ## Engineering & quality
 
-- **CI gates**: every push / PR runs `cargo fmt --check`, `cargo clippy -D warnings`, ESLint and `cargo test` ([workflow](.github/workflows/ci.yml))
-- **Test strategy**: 470+ unit/integration tests focusing on defensive parsing of the usage API (missing fields, proto3 omissions, field aliases, currency unit conversion), OAuth flow logic, version comparison and storage round-trips; real API responses (sanitized) are kept as regression fixtures
+- **CI gates**: every push / PR runs ESLint, `npm test` (Vitest), `npm run build`, `cargo fmt --check`, `cargo clippy -D warnings` and `cargo test` ([workflow](.github/workflows/ci.yml))
+- **Test strategy**: 560+ Rust unit/integration tests + 42 frontend component / IPC / contract tests covering defensive API parsing (missing fields, proto3 omissions, field aliases, currency unit conversion), refresh fault isolation, local log dedup and upgrade preservation, OAuth flow logic and storage round-trips; sanitized real API responses and Rust serde serialization are kept as regression fixtures
 - **Dependabot**: weekly PRs for npm / cargo / GitHub Actions updates
-- **Automated releases**: pushing a `v*` tag builds the NSIS installer and portable zip in CI and drafts a GitHub Release ([workflow](.github/workflows/release.yml))
+- **Automated releases**: pushing a `v*` tag builds the NSIS installer, portable zip and `SHA256SUMS` in CI and drafts a GitHub Release ([workflow](.github/workflows/release.yml))
 
 ## Contributing
 

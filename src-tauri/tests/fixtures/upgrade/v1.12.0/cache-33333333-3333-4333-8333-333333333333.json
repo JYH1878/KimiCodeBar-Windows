@@ -1,0 +1,15 @@
+{
+  "quota": {},
+  "fetched_at": 1785124800,
+  "monthly": null,
+  "monthly_expired": false,
+  "deepseek_balance": {
+    "is_available": true,
+    "availability_reported": true,
+    "currency": "CNY",
+    "total_balance": 88.8,
+    "total_balance_reported": true,
+    "granted_balance": 8.8,
+    "topped_up_balance": 80.0
+  }
+}

@@ -1,0 +1,158 @@
+{
+  "loading": false,
+  "accounts": [
+    {
+      "account": {
+        "id": "22222222-2222-4222-8222-222222222222",
+        "name": "工作号",
+        "login_method": "oauth",
+        "provider": "kimi"
+      },
+      "credential": false,
+      "quota": {
+        "five_hour": {
+          "used": 123456.0,
+          "limit": 900000.0,
+          "remaining": 776544.0,
+          "reset_time": "2026-07-27T06:30:00Z",
+          "percent_remaining": 86.28
+        },
+        "booster": {
+          "enabled": true,
+          "balance_yuan": 42.5,
+          "monthly_charge_limit_enabled": true,
+          "monthly_charge_limit_yuan": 200.0,
+          "monthly_used_yuan": 37.5,
+          "topup_limit_yuan": 50.0
+        }
+      },
+      "fetched_at": 1785124800,
+      "error": null,
+      "low_warning": false
+    },
+    {
+      "account": {
+        "id": "11111111-1111-4111-8111-111111111111",
+        "name": "账号 1",
+        "login_method": "api_key",
+        "provider": "kimi"
+      },
+      "credential": false,
+      "quota": {
+        "weekly": {
+          "used": 2100000.0,
+          "limit": 3000000.0,
+          "remaining": 900000.0,
+          "reset_time": "2026-08-02T16:00:00Z",
+          "percent_remaining": 30.0
+        },
+        "five_hour": {
+          "used": 450000.0,
+          "limit": 900000.0,
+          "remaining": 450000.0,
+          "reset_time": "2026-07-27T06:30:00Z",
+          "percent_remaining": 50.0
+        },
+        "membership_level": "PRO",
+        "booster": {
+          "enabled": false,
+          "balance_yuan": 0.0,
+          "monthly_charge_limit_enabled": false,
+          "monthly_charge_limit_yuan": 0.0,
+          "monthly_used_yuan": 0.0,
+          "topup_limit_yuan": 0.0
+        }
+      },
+      "fetched_at": 1785124830,
+      "error": null,
+      "low_warning": false,
+      "monthly": {
+        "total_pct": 16.12,
+        "kimi_pct": 11.12,
+        "code_pct": 5.0,
+        "reset_time": "2026-08-01T00:00:00Z"
+      },
+      "monthly_error": "网页登录态已过期，请到设置页更新"
+    },
+    {
+      "account": {
+        "id": "33333333-3333-4333-8333-333333333333",
+        "name": "DeepSeek",
+        "login_method": "api_key",
+        "provider": "deepseek"
+      },
+      "credential": false,
+      "quota": null,
+      "fetched_at": 1785124800,
+      "error": null,
+      "low_warning": false,
+      "deepseek_balance": {
+        "is_available": true,
+        "availability_reported": true,
+        "currency": "CNY",
+        "total_balance": 88.8,
+        "total_balance_reported": true,
+        "granted_balance": 8.8,
+        "topped_up_balance": 80.0
+      }
+    },
+    {
+      "account": {
+        "id": "44444444-4444-4444-8444-444444444444",
+        "name": "GLM 团队",
+        "login_method": "api_key",
+        "provider": "glm",
+        "glm_team": true,
+        "glm_org": "org-upgrade-sample",
+        "glm_project": "proj-upgrade-sample"
+      },
+      "credential": false,
+      "quota": {
+        "weekly": {
+          "used": 400000.0,
+          "limit": 2000000.0,
+          "remaining": 1600000.0,
+          "reset_time": "2026-08-02T16:00:00Z",
+          "percent_remaining": 80.0
+        },
+        "five_hour": {
+          "used": 100000.0,
+          "limit": 500000.0,
+          "remaining": 400000.0,
+          "reset_time": "2026-07-27T06:30:00Z",
+          "percent_remaining": 80.0
+        }
+      },
+      "fetched_at": 1785124800,
+      "error": "网络错误，展示缓存数据",
+      "low_warning": false
+    },
+    {
+      "account": {
+        "id": "55555555-5555-4555-8555-555555555555",
+        "name": "老账号",
+        "provider": "kimi"
+      },
+      "credential": false,
+      "quota": {
+        "weekly": {
+          "used": 2950000.0,
+          "limit": 3000000.0,
+          "remaining": 50000.0,
+          "reset_time": "2026-08-02T16:00:00Z",
+          "percent_remaining": 1.67
+        }
+      },
+      "fetched_at": 1785124410,
+      "error": null,
+      "low_warning": true,
+      "monthly": {
+        "total_pct": 91.5,
+        "kimi_pct": 80.0,
+        "code_pct": 11.5,
+        "reset_time": "2026-08-01T00:00:00Z"
+      },
+      "monthly_error": "网页登录态已过期，请到设置页更新"
+    }
+  ]
+}

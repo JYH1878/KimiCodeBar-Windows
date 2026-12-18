@@ -75,7 +75,137 @@
     "todayQuotaPct": "（占用周额度 {{pct}}%）",
     "recentOutputRate": "近 10 分钟输出速率 {{rate}} tok/s",
     "todayCacheHitRate": "今日缓存命中率 {{pct}}%",
-    "cacheHitRateShort": "命中率 {{pct}}%"
+    "cacheHitRateShort": "命中率 {{pct}}%",
+    "pairingHint": "仍有用量记录无法确认是否为同一调用，统计为暂估。",
+    "partialHint": "有本地来源没读到，数字可能偏小（「—」= 不确定是否为 0）"
+  },
+  "dataHealth": {
+    "title": "数据来源与健康状态",
+    "hint": "这里回答三件事：数据从哪来、上次何时刷新成功、现在能不能信。只有成功拿到、并且全部来源都读到的数据才会显示为 0。",
+    "refresh": "立即刷新",
+    "refreshing": "刷新中…",
+    "loadError": "读取健康状态失败：{{error}}",
+    "noAccounts": "还没有账号。添加账号并配置凭证后，这里会列出它的数据来源。",
+    "remoteTitle": "账号数据",
+    "localTitle": "本地日志",
+    "partialAccount": "部分结果",
+    "caps": "适用来源：{{caps}}",
+    "overall": {
+      "ok": "数据都在刷新周期内",
+      "attention": "有数据已过期或还没有结果",
+      "degraded": "有来源读不到或刷新失败"
+    },
+    "provider": {
+      "kimi": "Kimi",
+      "deepseek": "DeepSeek",
+      "glm": "GLM Coding Plan",
+      "unknown": "未识别的提供商"
+    },
+    "source": {
+      "quota": "官方额度",
+      "monthly": "网页月度总量",
+      "balance": "账户余额",
+      "membership": "会员等级"
+    },
+    "state": {
+      "fresh": "新鲜",
+      "stale": "已过期",
+      "not_configured": "未配置",
+      "never": "尚无结果",
+      "unavailable": "不可用"
+    },
+    "error": {
+      "unauthorized": "凭证无效或已过期",
+      "timeout": "请求超时",
+      "network": "网络不可达",
+      "credential": "读不到本地凭证",
+      "service": "服务端或响应异常"
+    },
+    "failedNote": "最近一次刷新失败（{{error}}），显示的是上次成功的数据",
+    "failedNoData": "刷新失败（{{error}}），还没有拿到过数据",
+    "listSeparator": "；",
+    "authExpired": "网页登录态已过期，请更新网页凭证",
+    "timeUnknown": "数据时间未知（来自旧版本缓存）",
+    "time": {
+      "justNow": "刚刚",
+      "secondsAgo": "{{n}} 秒前",
+      "minutesAgo": "{{n}} 分钟前",
+      "hoursAgo": "{{n}} 小时前",
+      "daysAgo": "{{n}} 天前"
+    },
+    "local": {
+      "scan": {
+        "never": "未扫描",
+        "ok": "完整",
+        "partial": "部分结果",
+        "empty": "无本地日志"
+      },
+      "partialNote": "本轮有本地来源没读到：下面的本地数字可能偏小，不能当作完整统计。",
+      "lastScan": "上次扫描 {{time}}",
+      "neverScanned": "还没有完成过扫描（点「立即刷新」或打开面板后会扫描）",
+      "since": "统计自 {{time}} 起",
+      "kind": {
+        "kimi_cli": "Kimi CLI",
+        "wsl": "WSL",
+        "extra_dir": "额外目录",
+        "claude_code": "Claude Code",
+        "codex": "Codex",
+        "opencode": "OpenCode",
+        "zcode": "ZCode"
+      },
+      "state": {
+        "ok": "正常",
+        "empty": "无日志",
+        "not_found": "未安装",
+        "not_configured": "未配置",
+        "unreachable": "不可达",
+        "timeout": "超时",
+        "ambiguous_pairing": "配对待确认",
+        "read_error": "读取失败",
+        "idle": "未运行"
+      },
+      "lastEvent": "最近用量 {{time}}",
+      "files": "文件 {{n}} 个",
+      "lines": "用量 {{usage}} 条 · 非用量 {{non}} 条 · 重复 {{dup}} 条",
+      "unrecognized": "未识别 {{n}} 条",
+      "partialTails": "写入中 {{n}} 个",
+      "unassignedEvents": "未归属 {{n}} 条",
+      "notRead": "本轮没读到，既有进度保留，下次续扫",
+      "idleNote": "WSL 发行版未运行时不扫描（避免把它唤起）"
+    },
+    "unassigned": {
+      "title": "未归属 Token（解析成功，但对不上任何已配置的账号）",
+      "today": "今日",
+      "week": "近 7 天",
+      "retained": "近 30 天",
+      "eventsLabel": "记录（条）",
+      "period": "统计时段 {{start}} 至 {{end}}",
+      "empty": "统计时段内没有未归属记录",
+      "untrusted": "本轮有来源没读到，以上数字可能偏小：「—」表示不确定是否为 0，「≥」表示至少。",
+      "hint": "常见原因：这个工具里的 API Key 没在「账号管理」登记（可登记为该账号的额外 Key），或日志里的凭证快照对不上现有账号。"
+    },
+    "lineKinds": {
+      "title": "日志行分类",
+      "usage": "用量事件",
+      "nonUsage": "普通非用量事件（与消耗无关的行，如会话元数据）",
+      "unassignedEvents": "已解析但无法归属的记录",
+      "partialTails": "写入中的残行（文件末尾还没写完的一行）",
+      "duplicates": "重复记录（同一事件写了多遍，已去重不计）",
+      "unrecognized": "未识别日志",
+      "roundTotal": "本轮 {{round}} · 累计 {{total}}",
+      "roundOnly": "本轮 {{round}}",
+      "totalOnly": "累计 {{total}}",
+      "afterScan": "扫描后显示",
+      "seeUnassigned": "见上方「未归属 Token」",
+      "hint": "残行会在下一次扫描从断点续读，不会丢；累计数自统计时段起点算起。"
+    },
+    "unrecognized": {
+      "invalid_json": "不是合法 JSON",
+      "missing_time": "缺时间字段",
+      "missing_identity": "缺事件身份",
+      "malformed": "字段损坏",
+      "none": "没有未识别的日志。"
+    }
   },
   "membership": {
     "title": "会员等级",
@@ -306,5 +436,31 @@
     "clear": "清除",
     "saving": "校验中…",
     "save": "校验并保存"
+  },
+  "usageHistory": {
+    "clearRelated": "清除关联会话筛选",
+    "workflow": "工作流",
+    "child": "子会话",
+    "title": "消耗明细",
+    "size": "历史数据库占用空间",
+    "sizeHint": "包含 SQLite 附属文件。",
+    "unknown": "未知",
+    "unassigned": "未归属",
+    "account": "账号",
+    "source": "来源",
+    "all": "全部",
+    "from": "开始日期",
+    "to": "结束日期",
+    "back": "返回会话列表",
+    "own": "仅本会话消耗",
+    "parent": "父会话",
+    "invalidDates": "结束日期须等于或晚于开始日期。",
+    "error": "无法加载消耗历史。",
+    "empty": "没有符合条件的消耗记录。",
+    "input": "输入",
+    "output": "输出",
+    "cache": "缓存读取",
+    "previous": "上一页",
+    "next": "下一页"
   }
 }

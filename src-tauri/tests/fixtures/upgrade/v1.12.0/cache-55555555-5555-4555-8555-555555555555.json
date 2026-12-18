@@ -1,0 +1,20 @@
+{
+  "quota": {
+    "weekly": {
+      "used": 2950000.0,
+      "limit": 3000000.0,
+      "remaining": 50000.0,
+      "reset_time": "2026-08-02T16:00:00Z",
+      "percent_remaining": 1.67
+    }
+  },
+  "fetched_at": 1785124410,
+  "monthly": {
+    "total_pct": 91.5,
+    "kimi_pct": 80.0,
+    "code_pct": 11.5,
+    "reset_time": "2026-08-01T00:00:00Z"
+  },
+  "monthly_expired": true,
+  "deepseek_balance": null
+}

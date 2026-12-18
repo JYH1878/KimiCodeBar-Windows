@@ -29,14 +29,16 @@
 //! `[secondary_model].model`；折叠只在展示层做、不落盘——scan-state.json 保留原始哨兵桶，
 //! 用户改配 secondary 后下次扫描自动按新映射显示；两处都解析不到时保留原样展示。
 //!
-//! 增量扫描：`{config_dir}/scan-state.json` 记录每个文件的已读字节偏移与分账号累计聚合，
-//! 每次只读各文件偏移之后的新字节；文件被截断/重写（长度 < 偏移）回退为从头读。
-//! 状态全量原子写（临时文件 + rename，与 storage.rs 同款）。
-//! 扫描节流：进程内缓存结果（ScanView），距上次扫描 < 180 秒直接返回缓存。
+//! 增量扫描：`{config_dir}/scan-state.json` 记录每个文件的续读游标与分账号累计聚合，
+//! 每次只读各文件游标之后的新字节；游标带文件身份与内容锚点（改名轮转、同名替换、
+//! 同一文件多路径都不错计，规则见 state.rs / tail.rs）。状态全量原子写
+//! （临时文件 + rename，与 storage.rs 同款）。
+//! 扫描节流：进程内缓存结果（ScanView），距上次扫描 < 180 秒直接返回缓存；
+//! 整轮扫描单航班（并发调用排队，不会两轮同时读盘）。
 //!
 //! 分账号归属：每次增量扫描按 home 各快照一次 CLI 凭证（snapshot_attribution(home)），
 //! 该 home 的新事件按自己 home 的快照归入对应桶
-//! （键 = 账号 id；比对全不中的进 "unassigned" 未归属桶，不做任何 UI 展示）：
+//! （键 = 账号 id；比对全不中的进 "unassigned" 未归属桶）：
 //! - 模型路由：先查该 home config.toml 的 [models] 表拿 provider（含 "kimi" → Kimi 路由，
 //!   覆盖 "managed:kimi-code"；"deepseek" 开头 → DeepSeek；其余 provider 下模型名小写
 //!   含 "glm" → GLM 路由；dashscope 等第三方 → 未归属）；
@@ -57,17 +59,17 @@
 //!
 //! 与 macOS 原版的已知差异（原版仓库不在本机，按钉死的契约语义实现）：
 //! - daily 固定输出最近 7 个自然日（无消耗的日子补 0），保证前端折线图逐日连续；
-//! - 按日×模型的累计聚合随偏移一起持久化在 scan-state.json：
+//! - 按日×模型的累计聚合随游标一起持久化在 scan-state.json：
 //!   增量读取下"今日分模型 by_model"必须靠落盘的按日×模型累计值，否则每次都得全量重读；
 //!   by_model 语义为今日（与卡片主体"今日/近 7 天"一致），不是全部时间累计；
 //! - 旧版状态（机器级 totals 合计、无 buckets 键）下次扫描时整体丢弃：清空聚合 +
-//!   全部文件偏移归零全量重扫（拍板：旧合计不做任何保留）；
+//!   全部文件从头全量重扫（拍板：旧合计不做任何保留）；
 //! - 已删账号的桶不主动清，30 天保留窗口自然衰减；
 //! - 文件截断回退为整文件重读，该文件的旧贡献理论上可能重复计数一次
 //!   （会话文件按 uuid 命名、只增不改，实际不会触发）；
-//! - 已消失文件的偏移按「本轮已扫 root 前缀」清理（见 scan_full）：root 整轮
-//!   不可达（停止的 WSL 发行版、探活失败的 UNC 额外目录）≠ 文件删除，其下
-//!   既有偏移与模型记忆条目原样保留，恢复可见后从旧偏移续扫、不重复计账；
+//! - 已消失文件的游标按「本轮已扫 root 前缀」清理（见 engine::cleanup_missing）：
+//!   root 整轮不可达（停止的 WSL 发行版、探活失败或超时的额外目录）≠ 文件删除，其下
+//!   既有游标与模型记忆条目原样保留，恢复可见后从旧游标续扫、不重复计账；
 //!   root 长期不可达时其下真被删的条目随之休眠（不占 CPU 不读盘，无害）；
 //! - 缓存命中率：Kimi wire 事件（inputOther+inputCacheRead+inputCacheCreation，
 //!   不含 output）与 ZCode 通道（inputTokens 已含缓存读写，见 zcode.rs）按日
@@ -80,15 +82,22 @@
 //! 与**全部账号（不分 provider）**登记的任一 key（keyring 主 key 或任一额外 key）
 //! 精确相等 → 归该账号；
 //! 取不到 key 或全不中进未归属桶（OAuth 形态登录设计内落此桶）。扫描状态新增
-//! 键（Claude 的 message.id 去重集、Codex 的文件级模型/累计、OpenCode 的
-//! time_created 水位 + id 去重集）全走 serde(default)，旧 scan-state 兼容不清零；
-//! 去重集按 48 小时裁剪防膨胀。新 harness 事件同样计入机器级活跃判定。
-//! ZCode（v1.7.3）零新增状态键：model-io jsonl 逐请求一行 append-only，
-//! 去重完全走共用 files 偏移表。
+//! 键覆盖 Claude 请求分量、Codex 文件累计与 fork 阶段、OpenCode 水位与未完成消息、
+//! 跨库消息 ID 和 ZCode 请求尝试。去重状态覆盖整个保留期。
+//!
+//! 健康信息（v1.13.0）：每轮扫描随 ScanView 产出 `health::ScanHealth`——各来源状态、
+//! 行分类计数（用量 / 普通非用量 / 未识别 / 重复）、未归属汇总与统计时段。
+//! 只含汇总数字、脱敏来源标签与错误类别，不含路径、密钥或日志原文。
+//!
+//! 模块划分：state.rs（落盘状态与游标形状）、tail.rs（文件身份与续读判定）、
+//! lines.rs（行分类口径）、health.rs（健康快照形状）、isolate.rs（阻塞来源的隔离执行）、
+//! engine.rs（发现 → 认领 → 续读解析 → 清理落盘的编排）、四家 harness 子模块。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, NaiveDate, TimeZone};
 use serde::{Deserialize, Serialize};
@@ -97,8 +106,31 @@ use crate::history::HistoryPoint;
 
 mod claude;
 mod codex;
+mod engine;
+mod health;
+pub mod history;
+mod isolate;
+mod lines;
 mod opencode;
+mod state;
+mod tail;
 mod zcode;
+mod zcode_db;
+mod zcode_pairing;
+
+pub use health::{
+    kinds, LocalSourceHealth, ScanHealth, ScanStatus, SourceState, UnassignedSummary,
+};
+use lines::{bump_kind, KindCounts, Parsed};
+pub use lines::{KindCount, LineCounts, UnrecognizedKind};
+use state::load_state;
+// 以下仅供测试模块经 `use super::*` 取用（测试直接驱动状态读写与续读判定）
+#[cfg(test)]
+use engine::scan_full;
+#[cfg(test)]
+use state::{fresh_state, save_state, FileCursor, STATE_VERSION};
+#[cfg(test)]
+use tail::read_new_lines;
 
 /// 扫描节流：距上次扫描小于该秒数直接返回进程内缓存结果
 const THROTTLE_SECS: i64 = 180;
@@ -111,11 +143,13 @@ const TOP_MODELS: usize = 5;
 /// 副模型哨兵：secondary_model 实验下子 agent 的 usage.record model 落该字面值
 const SECONDARY_SENTINEL: &str = "__secondary__";
 /// 跨 Harness 去重集（Claude message.id / OpenCode 消息 id）的保留窗口（毫秒）
-const HARNESS_DEDUP_MS: i64 = 48 * 3600 * 1000;
+const HARNESS_DEDUP_MS: i64 = (BY_DATE_RETENTION_DAYS + 2) * 24 * 3600 * 1000;
 /// 输出速率滑动窗口：只统计扫描时刻近该窗口内的 step.end 采样
 const RECENT_RATE_WINDOW_MS: i64 = 10 * 60 * 1000;
 /// CSV 表头（与导出约定一致）：时间为本地 ISO（YYYY-MM-DDTHH:mm:ss）
 const CSV_HEADER: &str = "time,weekly,five_hour,monthly";
+/// 单个额外目录（UNC 阻塞 IO）一轮扫描的时间预算：超出即按「超时」上报，不再等待
+const EXTRA_DIR_BUDGET: Duration = Duration::from_secs(5);
 
 /// 某一天的消耗（与 src/types.ts 的 DailyUsage 一一对应）
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -156,11 +190,20 @@ pub struct LocalUsageStats {
     /// 今日缓存命中率（即 daily 末位那天的 cache_hit_rate，前端免翻 daily）；
     /// 今日输入总量为 0 为 null
     pub today_cache_hit_rate: Option<f64>,
+    /// 这份统计的覆盖是否完整，决定 0 能不能当「实测零」显示：
+    /// true = 全部本地来源都读到了，0 是实测值；false = 有来源不可达 / 超时 / 读失败，
+    /// 数字只算下界；null = 还没有完成过扫描。后端每次扫描都会填写，null 只出现在
+    /// 旧版本后端与「从未扫描」的占位上
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measured: Option<bool>,
+    /// Some usage observations have competing identities.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ambiguous_pairing: bool,
 }
 
-/// 扫描结果视图（scan 的返回）：机器级最近事件时间 + 各桶统计。
-/// by_account 的键 = 账号 id 或未归属桶 UNASSIGNED_BUCKET（UI 只按账号 id 取，
-/// 未归属数字不出现在任何页面）
+/// 扫描结果视图（scan 的返回）：机器级最近事件时间 + 各桶统计 + 健康快照。
+/// by_account 的键 = 账号 id 或未归属桶 UNASSIGNED_BUCKET（面板只按账号 id 取，
+/// 未归属数字只出现在设置页健康区）
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ScanView {
     /// 全部桶（含未归属）最近 usage.record 事件时间的 max（epoch 毫秒）；
@@ -172,6 +215,17 @@ pub struct ScanView {
     pub last_scan_at: Option<i64>,
     /// 无桶账号的空统计模板：daily 补全最近 7 天零值、last_scan_at 照填（诚实零）
     pub empty: LocalUsageStats,
+    /// 本轮扫描的健康快照（来源状态 / 行分类 / 未归属汇总）
+    pub health: ScanHealth,
+}
+
+/// 覆盖是否完整（纯函数）：有来源没读到 → false；从未完成过扫描 → None
+pub(super) fn coverage_of(state: ScanStatus) -> Option<bool> {
+    match state {
+        ScanStatus::Never => None,
+        ScanStatus::Partial => Some(false),
+        ScanStatus::Ok | ScanStatus::Empty => Some(true),
+    }
 }
 
 impl ScanView {
@@ -182,78 +236,271 @@ impl ScanView {
             .cloned()
             .unwrap_or_else(|| self.empty.clone())
     }
+
+    /// 给全部分桶统计与空模板打上覆盖标记（视图组装完调用一次）
+    pub(super) fn mark_coverage(&mut self) {
+        let measured = coverage_of(self.health.state);
+        let ambiguous = self.health.unassigned.ambiguous_pairing;
+        for stats in self
+            .by_account
+            .values_mut()
+            .chain(std::iter::once(&mut self.empty))
+        {
+            stats.measured = measured;
+            stats.ambiguous_pairing = ambiguous;
+        }
+    }
 }
+
+/// 本地扫描的结果节流周期（秒）：距上次完成的扫描不足这么久，`scan` 直接返回缓存。
+/// 健康页据此判定本地数据新鲜 / 陈旧
+pub const SCAN_THROTTLE_SECS: i64 = THROTTLE_SECS;
 
 /// 进程内结果缓存（节流用）：上次扫描完成时刻（epoch 秒）+ 结果
 static SCAN_CACHE: Mutex<Option<(i64, ScanView)>> = Mutex::new(None);
+/// 扫描单航班锁：整轮扫描串行——节流判断与全量扫描之间不再有重入窗口
+/// （v1.12.0 两处调用可同时通过节流判断、各自全量读盘，先发后至的那轮还会覆盖缓存）
+static SCAN_LOCK: Mutex<()> = Mutex::new(());
+/// 扫描在途标志（供刷新编排判断「要不要再踢一次扫描」：在途就不再启动新任务）
+static SCAN_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+/// 发布代次：每轮全量扫描递增；只有仍是最新一轮的结果才允许进缓存（迟到结果不得覆盖）
+static SCAN_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// 扫描一次本地用量：距上次 < 180 秒返回进程内缓存，否则增量扫描并落盘状态。
-/// 永不失败：sessions 目录不存在、单文件读失败、状态写失败、凭证快照读取失败
-/// 均容忍为（部分）空结果 —— 与 history 一致，统计是派生数据，丢了重扫即可。
-pub fn scan() -> ScanView {
-    let now = chrono::Local::now();
-    let now_secs = now.timestamp();
-    {
-        let cache = SCAN_CACHE.lock().unwrap();
-        if let Some((scanned_at, view)) = &*cache {
-            if now_secs - *scanned_at < THROTTLE_SECS {
-                return view.clone();
-            }
+fn cache_guard() -> std::sync::MutexGuard<'static, Option<(i64, ScanView)>> {
+    SCAN_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// 节流窗口内的缓存结果
+fn cached_view(now_secs: i64) -> Option<ScanView> {
+    cache_guard()
+        .as_ref()
+        .filter(|(scanned_at, _)| now_secs - *scanned_at < THROTTLE_SECS)
+        .map(|(_, view)| view.clone())
+}
+
+/// 发布闸门（纯函数便于单测）：本轮序号仍是最新一轮才允许写入缓存
+fn should_publish(scan_seq: u64, latest_seq: u64) -> bool {
+    scan_seq == latest_seq
+}
+
+/// 测试探针：同时在跑的全量扫描数与历史峰值（证明整轮扫描单航班）
+#[cfg(test)]
+mod test_support {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    pub(super) static FRESH_SCAN_ACTIVE: AtomicUsize = AtomicUsize::new(0);
+    pub(super) static FRESH_SCAN_PEAK: AtomicUsize = AtomicUsize::new(0);
+
+    pub(super) struct ActiveScan;
+
+    impl ActiveScan {
+        pub(super) fn enter() -> Self {
+            let active = FRESH_SCAN_ACTIVE.fetch_add(1, Ordering::SeqCst) + 1;
+            FRESH_SCAN_PEAK.fetch_max(active, Ordering::SeqCst);
+            ActiveScan
         }
     }
-    let view = scan_fresh(now.timestamp_millis(), &chrono::Local);
-    *SCAN_CACHE.lock().unwrap() = Some((now_secs, view.clone()));
+
+    impl Drop for ActiveScan {
+        fn drop(&mut self) {
+            FRESH_SCAN_ACTIVE.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+}
+
+/// 扫描一次本地用量：距上次 < 180 秒返回进程内缓存，否则增量扫描并落盘状态。
+/// 整轮扫描单航班：并发调用排队，不会两轮同时读盘。永不失败：sessions 目录不存在、
+/// 单文件读失败、状态写失败、凭证快照读取失败均容忍为（部分）空结果——统计是派生
+/// 数据，丢了重扫即可。额外目录在独立线程、5 秒预算内完成，卡住的来源不会拖住本轮
+/// （按「超时」上报，既有游标保留）。
+pub fn scan() -> ScanView {
+    let now_secs = chrono::Local::now().timestamp();
+    if let Some(view) = cached_view(now_secs) {
+        return view;
+    }
+    let _guard = SCAN_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    // 等锁期间可能已有同轮扫描完成：再查一次缓存，不重复全量读盘
+    if let Some(view) = cached_view(now_secs) {
+        return view;
+    }
+    let seq = SCAN_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
+    SCAN_IN_FLIGHT.store(true, Ordering::SeqCst);
+    #[cfg(test)]
+    let _active = test_support::ActiveScan::enter();
+    let view = scan_fresh(chrono::Local::now().timestamp_millis(), &chrono::Local);
+    SCAN_IN_FLIGHT.store(false, Ordering::SeqCst);
+    // 代次闸门：持锁期间 seq 恒为最新；闸门是为「将来有人把扫描挪到锁外」设的防线
+    if should_publish(seq, SCAN_SEQ.load(Ordering::SeqCst)) {
+        *cache_guard() = Some((now_secs, view.clone()));
+    }
     view
+}
+
+/// Clear the local token details for a removed account and invalidate its scan view.
+pub fn erase_account_history(account: &str) -> Result<(), String> {
+    let _guard = SCAN_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    history::erase_account(&state_file_path(), account)
+        .map_err(|_| "local_history_unavailable".to_owned())?;
+    *cache_guard() = None;
+    Ok(())
+}
+
+/// 最近一次完成扫描的结果（进程内，不触发新扫描）；进程启动后尚未扫过为 None
+pub fn latest_view() -> Option<ScanView> {
+    cache_guard().as_ref().map(|(_, view)| view.clone())
+}
+
+/// 是否有扫描在途（刷新编排据此决定要不要再踢一次：在途就不启动新任务，避免积压）
+pub fn scan_in_flight() -> bool {
+    SCAN_IN_FLIGHT.load(Ordering::SeqCst)
+}
+
+/// 当前健康快照（不触发扫描）：进程内有完成结果取其健康部分；尚未扫过则由落盘状态
+/// 拼一份（状态 = never，带重启前的 last_scan_at 与累计数字），健康页首屏用
+pub fn health() -> ScanHealth {
+    match latest_view() {
+        Some(view) => view.health,
+        None => engine::persisted_health(&state_file_path(), chrono::Local::now().date_naive()),
+    }
 }
 
 /// 不节流的完整扫描（scan 去掉进程内缓存的部分，测试可直接驱动）：
 /// 枚举全部 CLI home → 每个 home 用自己的凭证快照 → 逐 home 增量扫描；
 /// 另采集四家 harness（Claude Code / Codex / OpenCode / ZCode）的扫描输入一并扫。
-/// home 枚举失败（取不到用户目录）容忍为空目标，按空结果扫描
+/// home 枚举失败（取不到用户目录）容忍为空目标，按空结果扫描。
+/// 额外目录（UNC 阻塞 IO）全部在独立线程同时启动、共用 EXTRA_DIR_BUDGET 一个截止时间
 fn scan_fresh<Tz: TimeZone>(now_ms: i64, tz: &Tz) -> ScanView
 where
     Tz::Offset: std::fmt::Display,
 {
     let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"));
-    let mut targets: Vec<(PathBuf, Attribution)> = home
+    let mut sources: Vec<LocalSourceHealth> = Vec::new();
+    let mut targets: Vec<(PathBuf, Attribution)> = Vec::new();
+
+    // 本机 Kimi CLI home：该 home 的事件用该 home 的快照归属（凭证三处全在该 home 内）
+    let local_homes = home
         .as_deref()
         .map(Path::new)
         .map(cli_homes)
-        .unwrap_or_default()
-        .into_iter()
-        .map(|h| {
-            // 该 home 的事件用该 home 的快照归属（凭证三处全在该 home 内）
-            let attribution = snapshot_attribution(&h);
-            (h.join("sessions"), attribution)
-        })
-        .collect();
-    // WSL 侧 home 并列进扫描目标：与本地 home 同一节流节奏，各用自己 home 的
-    // 凭证快照归属（同账号自然归同桶）；WSL 未装/关机时 wsl_homes 为空，无特殊分支
-    for wsl_home in wsl_homes() {
-        let attribution = snapshot_attribution(&wsl_home);
-        targets.push((wsl_home.join("sessions"), attribution));
+        .unwrap_or_default();
+    if local_homes.is_empty() {
+        sources.push(LocalSourceHealth::new(
+            kinds::KIMI_CLI,
+            1,
+            SourceState::NotFound,
+        ));
     }
+    for (idx, cli_home) in local_homes.iter().enumerate() {
+        let attribution = snapshot_attribution(cli_home);
+        targets.push((cli_home.join("sessions"), attribution));
+        sources.push(LocalSourceHealth::new(
+            kinds::KIMI_CLI,
+            idx as u32 + 1,
+            SourceState::Ok,
+        ));
+    }
+
+    // WSL 侧 CLI home 并列进扫描目标：与本地 home 同一节流节奏，各用自己 home 的
+    // 凭证快照归属（同账号自然归同桶）；WSL 未装/关机时无目标，只留一条状态
+    match wsl_homes() {
+        WslScan::NotFound => {
+            sources.push(LocalSourceHealth::new(kinds::WSL, 1, SourceState::NotFound));
+        }
+        WslScan::Idle => {
+            sources.push(LocalSourceHealth::new(kinds::WSL, 1, SourceState::Idle));
+        }
+        WslScan::Homes(homes) if homes.is_empty() => {
+            sources.push(LocalSourceHealth::new(kinds::WSL, 1, SourceState::Empty));
+        }
+        WslScan::Homes(homes) => {
+            for (idx, (wsl_home, label)) in homes.into_iter().enumerate() {
+                let attribution = snapshot_attribution(&wsl_home);
+                targets.push((wsl_home.join("sessions"), attribution));
+                sources.push(LocalSourceHealth {
+                    label,
+                    ..LocalSourceHealth::new(kinds::WSL, idx as u32 + 1, SourceState::Ok)
+                });
+            }
+        }
+    }
+
     // 远程额外扫描目录（设置里手填的 UNC/Samba 路径，issue #57 上半）：只覆盖 Kimi Code
     // 的 sessions/**/wire.jsonl，ZCode/Claude 等 harness 目录仍只认本机、不做远程。
     // 铁规：走独立只读扫描通道，绝不并进本机 cli_homes 枚举。
-    // 已知风险：UNC 是阻塞 IO 无超时，服务器睡眠/断网会卡住本轮后台扫描
-    // （扫描本就跑在 spawn_blocking，不卡 UI，只是本轮结果晚到）。
-    for dir in crate::storage::load_settings()
+    // UNC 是阻塞 IO 无超时：服务器睡眠/断网会卡住，所以每个目录在独立线程里扫，
+    // 本轮最多等 EXTRA_DIR_BUDGET——卡住的目录按「超时」上报，其余来源照常出数。
+    let state_path = state_file_path();
+    let mut extra_results: Vec<engine::ExtraRootScan> = Vec::new();
+    let extra_dirs = crate::storage::load_settings()
         .unwrap_or_default()
-        .extra_scan_dirs
-    {
-        let home = PathBuf::from(&dir);
-        // 先探活：不可达（服务器关机/路径拼错）本轮跳过，warn 不报错（扫描永不失败哲学）；
-        // 用 Path::exists（std::fs::exists 要 1.81，本 crate MSRV 1.77），失败同样按 false 跳过
-        if !home.exists() {
-            tracing::warn!("额外扫描目录不可达，本轮跳过: {dir}");
-            continue;
+        .extra_scan_dirs;
+    if extra_dirs.is_empty() {
+        sources.push(LocalSourceHealth::new(
+            kinds::EXTRA_DIR,
+            1,
+            SourceState::NotConfigured,
+        ));
+    } else {
+        let state = load_state(&state_path);
+        // 全部目录同时启动、共用一个截止时间：10 个目录都不可达时最坏也只等
+        // EXTRA_DIR_BUDGET，而不是每个各等一遍。先按设置顺序占位，结论回填
+        let deadline = Instant::now() + EXTRA_DIR_BUDGET;
+        let mut pending = Vec::new();
+        for (idx, dir) in extra_dirs.iter().enumerate() {
+            let home = PathBuf::from(dir);
+            let root = tail::path_key(&home);
+            let slice = engine::state_slice_under(&state, &root);
+            let ordinal = idx as u32 + 1;
+            let source_index = sources.len();
+            sources.push(LocalSourceHealth::new(
+                kinds::EXTRA_DIR,
+                ordinal,
+                // 占位即「超时」：上一轮的同目录线程还没结束时 start 不会再启动，
+                // 结论仍是超时
+                SourceState::Timeout,
+            ));
+            pending.push((
+                source_index,
+                isolate::start(&format!("{}:{root}", kinds::EXTRA_DIR), move || {
+                    engine::scan_extra_root(&home, slice, source_index)
+                }),
+            ));
         }
-        let attribution = snapshot_attribution(&home);
-        targets.push((home.join("sessions"), attribution));
+        for (source_index, started) in pending {
+            let source = &mut sources[source_index];
+            match started {
+                // 线程起不来：读取失败
+                Err(isolate::StartError::SpawnFailed) => source.state = SourceState::ReadError,
+                // 上一轮的同目录线程还没结束：保持占位的「超时」，不重复启动
+                Err(isolate::StartError::AlreadyRunning) => {}
+                Ok(job) => match job.wait_until(deadline) {
+                    isolate::Isolated::Done(scan) => {
+                        source.state = scan.state;
+                        extra_results.push(scan);
+                    }
+                    // 到点没结果（线程仍在跑或异常退出）：本轮无结论，保持超时
+                    isolate::Isolated::TimedOut => {}
+                },
+            }
+        }
     }
+
     let harness = harness_input(home.as_deref());
-    let mut view = scan_full(&targets, &harness, &state_file_path(), now_ms, tz);
+    let mut view = engine::scan_full_with(
+        &targets,
+        &harness,
+        &extra_results,
+        sources,
+        &state_path,
+        now_ms,
+        tz,
+    );
     // __secondary__ 桶并入真实副模型（展示层折叠，不落盘；解析不到保留原样）：逐桶折叠
     if let Some(target) = resolve_secondary_model() {
         for stats in view.by_account.values_mut() {
@@ -396,7 +643,7 @@ pub fn export_usage_report() -> Result<PathBuf, String> {
 // ---------------------------------------------------------------------------
 
 /// 一条 usage.record 事件的解析结果
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct UsageEvent {
     /// epoch 毫秒
     ts_ms: i64,
@@ -407,6 +654,8 @@ struct UsageEvent {
     /// 输入总量（缓存命中率分母，不含 output；Kimi 为 inputOther+inputCacheRead+
     /// inputCacheCreation 之和，ZCode 即 inputTokens——已含缓存读写，见 zcode.rs）
     input_total: u64,
+    #[serde(default, skip_serializing_if = "history::Identity::is_empty")]
+    history: history::Identity,
 }
 
 /// usage 字段（usage.record 与嵌套 step.end 的 usage 同形）：camelCase 原文映射
@@ -434,14 +683,36 @@ impl UsageFields {
     }
 }
 
-/// 解析单行 wire.jsonl：合法 usage.record 返回事件；其他类型 / 坏 JSON / 缺 time 返回 None。
-/// 缺 model 计入 "unknown" 桶（token 是真实烧掉的，不该因缺标签丢弃）；
-/// usage 字段缺失按 0 计。纯函数，可直接单测。
-fn parse_usage_line(line: &str) -> Option<UsageEvent> {
+/// 一批新行的分类计数（harness 子模块回传编排层）
+#[derive(Debug, Default, Clone)]
+pub(super) struct HarnessCounts {
+    pub lines: LineCounts,
+    /// 未识别日志「类别 → 条数」
+    pub unrecognized: KindCounts,
+}
+
+impl HarnessCounts {
+    /// 记一条未识别日志
+    pub fn unrecognized(&mut self, kind: UnrecognizedKind) {
+        self.lines.unrecognized += 1;
+        bump_kind(&mut self.unrecognized, kind);
+    }
+}
+
+/// Kimi wire 行里承载用量的两种事件
+enum KimiUsage {
+    /// usage.record：入账
+    Record(Box<UsageEvent>),
+    /// 嵌套 step.end：只进近 10 分钟速率采样
+    Step(StepEndEvent),
+}
+
+/// 由已解析的 JSON 取 usage.record（`type` 已由调用方判定）：
+/// 缺 time → 未识别（缺时间：无法定位日期）；字段类型损坏 → 未识别；
+/// 缺 model 计 "unknown" 桶（token 是真实烧掉的，不该因缺标签丢弃）；usage 字段缺失按 0 计
+fn usage_event_from_value(value: serde_json::Value) -> Result<UsageEvent, UnrecognizedKind> {
     #[derive(Deserialize)]
     struct WireLine {
-        #[serde(rename = "type")]
-        kind: String,
         #[serde(default)]
         model: Option<String>,
         #[serde(default)]
@@ -449,21 +720,30 @@ fn parse_usage_line(line: &str) -> Option<UsageEvent> {
         #[serde(default)]
         time: Option<i64>,
     }
-
-    let line: WireLine = serde_json::from_str(line).ok()?;
-    if line.kind != "usage.record" {
-        return None;
-    }
+    let line: WireLine = serde_json::from_value(value).map_err(|_| UnrecognizedKind::Malformed)?;
     // 无法定位日期的事件没有统计价值（真实数据 time 恒存在）
-    let ts_ms = line.time?;
+    let ts_ms = line.time.ok_or(UnrecognizedKind::MissingTime)?;
     let usage = line.usage.unwrap_or_default();
-    Some(UsageEvent {
+    Ok(UsageEvent {
         ts_ms,
         model: line.model.unwrap_or_else(|| "unknown".to_string()),
         tokens: usage.total(),
         cache_read: usage.input_cache_read,
         input_total: usage.input_total(),
+        history: history::Identity::default(),
     })
+}
+
+/// 解析单行 wire.jsonl：合法 usage.record 返回事件；其他类型 / 坏 JSON / 缺 time 返回 None。
+/// 缺 model 计入 "unknown" 桶（token 是真实烧掉的，不该因缺标签丢弃）；
+/// usage 字段缺失按 0 计。纯函数（测试专用入口，生产走 classify_kimi_line）。
+#[cfg(test)]
+fn parse_usage_line(line: &str) -> Option<UsageEvent> {
+    let value = serde_json::from_str::<serde_json::Value>(line).ok()?;
+    if value.get("type").and_then(|kind| kind.as_str()) != Some("usage.record") {
+        return None;
+    }
+    usage_event_from_value(value).ok()
 }
 
 /// 一条嵌套 step.end 事件的解析结果（输出速率的原料）
@@ -484,12 +764,21 @@ struct StepEndEvent {
 /// "step":1,"finishReason":"tool_use","usage":{"inputOther":100,"output":10,
 /// "inputCacheRead":0,"inputCacheCreation":0},"llmStreamDurationMs":2000},"time":1786600148000}`。
 /// llmStreamDurationMs 为 0/缺失的丢弃（速率分母防除零）；usage 缺失按 0 计。
-/// 纯函数，可直接单测。
+/// 纯函数（测试专用入口，生产走 classify_kimi_line）。
+#[cfg(test)]
 fn parse_step_end_line(line: &str) -> Option<StepEndEvent> {
+    let value = serde_json::from_str::<serde_json::Value>(line).ok()?;
+    if value.get("type").and_then(|kind| kind.as_str()) != Some("context.append_loop_event") {
+        return None;
+    }
+    step_end_from_value(value)
+}
+
+/// 由已解析的 JSON 取嵌套 step.end（`type` 已由调用方判定）。
+/// 窗口时间取行顶层 time（实测在此层）；个别形态带在嵌套事件里时兜底
+fn step_end_from_value(value: serde_json::Value) -> Option<StepEndEvent> {
     #[derive(Deserialize)]
     struct WireLine {
-        #[serde(rename = "type")]
-        kind: String,
         #[serde(default)]
         time: Option<i64>,
         #[serde(default)]
@@ -510,15 +799,11 @@ fn parse_step_end_line(line: &str) -> Option<StepEndEvent> {
         duration_ms: u64,
     }
 
-    let line: WireLine = serde_json::from_str(line).ok()?;
-    if line.kind != "context.append_loop_event" {
-        return None;
-    }
+    let line: WireLine = serde_json::from_value(value).ok()?;
     let event = line.event?;
     if event.kind != "step.end" {
         return None;
     }
-    // 窗口时间取行顶层 time（实测在此层）；个别形态带在嵌套事件里时兜底
     let ts_ms = line.time.or(event.time)?;
     if event.duration_ms == 0 {
         return None;
@@ -529,6 +814,26 @@ fn parse_step_end_line(line: &str) -> Option<StepEndEvent> {
         output_tokens: event.usage.map_or(0, |u| u.output),
         duration_ms: event.duration_ms,
     })
+}
+
+/// 单行归类（每行只做一次 JSON 解析）：usage.record / 嵌套 step.end 是用量事件；
+/// 其余合法行是普通非用量事件；坏 JSON 是未识别日志
+fn classify_kimi_line(line: &str) -> Parsed<KimiUsage> {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+        return Parsed::Unrecognized(UnrecognizedKind::InvalidJson);
+    };
+    match value.get("type").and_then(|kind| kind.as_str()) {
+        Some("usage.record") => match usage_event_from_value(value) {
+            Ok(event) => Parsed::Usage(KimiUsage::Record(Box::new(event))),
+            Err(kind) => Parsed::Unrecognized(kind),
+        },
+        Some("context.append_loop_event") => match step_end_from_value(value) {
+            Some(step) => Parsed::Usage(KimiUsage::Step(step)),
+            // 零时长 / 缺时间的 step.end：认得出来但不承载可用采样，按普通事件计
+            None => Parsed::NonUsage,
+        },
+        _ => Parsed::NonUsage,
+    }
 }
 
 /// epoch 毫秒 → 指定时区的本地日期键 YYYY-MM-DD；时间戳溢出为 None
@@ -575,6 +880,9 @@ struct UsageAggregator {
     /// 近 10 分钟滑动窗口内的 step.end 采样（输出速率原料；每次扫描裁剪防膨胀）
     #[serde(default)]
     step_samples: Vec<StepSample>,
+    /// 账本建立以来入账的用量事件条数（健康页「未归属记录」的口径）
+    #[serde(default)]
+    events: u64,
 }
 
 impl UsageAggregator {
@@ -589,6 +897,7 @@ impl UsageAggregator {
             self.last_event_at
                 .map_or(event.ts_ms, |old| old.max(event.ts_ms)),
         );
+        self.events += 1;
         if let Some(date) = date_key(event.ts_ms, tz) {
             *self.by_date.entry(date.clone()).or_insert(0) += event.tokens;
             let models = self.by_date_model.entry(date.clone()).or_default();
@@ -693,6 +1002,9 @@ impl UsageAggregator {
             last_event_at: self.last_event_at,
             recent_output_tok_per_sec: self.recent_output_rate(now_ms),
             today_cache_hit_rate: day_cache_hit_rate(today),
+            // 视图组装完由 ScanView::mark_coverage 统一填写
+            measured: None,
+            ambiguous_pairing: false,
         }
     }
 }
@@ -715,107 +1027,12 @@ fn fold_secondary_model(by_model: &mut Vec<ModelUsage>, target: &str) {
     by_model.truncate(TOP_MODELS);
 }
 
-/// scan-state.json 的格式版本：归属/聚合规则发生变化即 +1，load_state 发现不一致
-/// 整体丢弃全量重扫（老用户的历史消耗按新规则重新归属）。
-/// 1 = 分账号 buckets 时代（无 version 字段的隐式版本）；2 = 新增 GLM 归属路由；
-/// 3 = 新增近 10 分钟 step.end 输出速率聚合（UsageAggregator 新增 step_samples）；
-/// 4 = 缺 model 的 step.end 改随会话级模型记忆（kimi_models）归属——修 DeepSeek
-///     模型会话的速率采样被 CLI 兜底（Kimi 优先）张冠李戴到 Kimi 桶；
-/// 5 = WSL 抖动重复计账根修（四张表的 retain 清理从「全盘 disk_paths」改为
-///     「按本轮已扫 root 前缀」，见 scan_full）+ 按日缓存命中率聚合
-///     （by_date_cache_read / by_date_input）。存量虚高账本随版本不一致整体
-///     丢弃、按现存文件全量重扫归位（拍板：立刻清净，不等 30 天自然衰减；
-///     已被删除会话的历史消耗随之消失，诚实口径）；
-/// 6 = ZCode（GLM）通道补缓存分量（cache_read = cacheReadTokens、input_total =
-///     inputTokens，见 zcode.rs）+ tokens 口径修正（inputTokens 已含缓存读写，
-///     原四项相加把缓存读/写加了第二遍、虚高约 1.9 倍）。同为升级即全量重扫：
-///     已被 ZCode 轮转删除的旧日志随之出账（拍板接受，账面归真实）
-const STATE_VERSION: u32 = 6;
-
-/// 扫描状态（scan-state.json）：格式版本 + 文件偏移 + 分桶累计聚合。损坏/不存在容忍为空状态重新全扫
-#[derive(Debug, Default, Serialize, Deserialize)]
-struct ScanState {
-    /// 格式版本（缺失按 0 = GLM 归属路由之前的旧版）：与 STATE_VERSION 不一致即整体丢弃
-    #[serde(default)]
-    version: u32,
-    /// 上次完成扫描时间（epoch 秒）
-    #[serde(default)]
-    last_scan_at: Option<i64>,
-    /// 文件路径 → 已读字节偏移（Kimi wire.jsonl + Claude/Codex 的 jsonl 共用）
-    #[serde(default)]
-    files: HashMap<String, u64>,
-    /// 分桶累计聚合：键 = 账号 id，未归属桶键为 UNASSIGNED_BUCKET
-    /// （增量读取下全时间统计的来源；旧版机器级 totals 合计见 load_state 的迁移）
-    #[serde(default)]
-    buckets: HashMap<String, UsageAggregator>,
-    /// Claude message.id → 已计入（跨文件全局去重：resume 会话文件会复制旧消息）
-    #[serde(default)]
-    claude_ids: HashMap<String, ClaudeIdEntry>,
-    /// Codex 文件路径 → 最近 turn_context 模型（增量续扫下跨批次记忆）
-    #[serde(default)]
-    codex_models: HashMap<String, String>,
-    /// Codex 文件路径 → 上次 total_token_usage 累计（差分基线）
-    #[serde(default)]
-    codex_totals: HashMap<String, CodexTotals>,
-    /// Kimi wire.jsonl 文件路径 → 会话最近所见模型（usage.record / 带 model 的
-    /// step.end 推进；增量续扫下跨批次记忆，供缺 model 的 step.end 归属用）
-    #[serde(default)]
-    kimi_models: HashMap<String, String>,
-    /// OpenCode 数据目录 → 扫描水位与已计消息 id
-    #[serde(default)]
-    opencode: HashMap<String, OpenCodeDbState>,
-}
-
-/// Claude message.id 去重条目：已计入 tokens + 最近见到的时间（48h 裁剪依据）
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
-struct ClaudeIdEntry {
-    #[serde(default)]
-    tokens: u64,
-    #[serde(default)]
-    seen_ms: i64,
-}
-
-/// Codex 文件级累计快照（total_token_usage 差分基线；分量取 max 推进防快照回退）
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
-struct CodexTotals {
-    #[serde(default)]
-    input: u64,
-    #[serde(default)]
-    cached: u64,
-    #[serde(default)]
-    output: u64,
-}
-
-impl CodexTotals {
-    /// 当前值相对上次基线的正向差（负差按 0 丢弃）
-    fn diff(&self, prev: &CodexTotals) -> u64 {
-        self.input.saturating_sub(prev.input)
-            + self.cached.saturating_sub(prev.cached)
-            + self.output.saturating_sub(prev.output)
-    }
-
-    /// 基线按分量 max 推进（限流刷新重发旧快照不让基线回退）
-    fn merge_max(&mut self, other: &CodexTotals) {
-        self.input = self.input.max(other.input);
-        self.cached = self.cached.max(other.cached);
-        self.output = self.output.max(other.output);
-    }
-}
-
-/// OpenCode 单库扫描状态：time_created 水位 + 已计消息 id → 其时间戳（48h 裁剪）
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
-struct OpenCodeDbState {
-    #[serde(default)]
-    watermark_ms: i64,
-    #[serde(default)]
-    ids: HashMap<String, i64>,
-}
-
 // ---------------------------------------------------------------------------
 // 分账号归属（纯函数 + 凭证快照入参化，可直接单测；快照实现见 snapshot_attribution）
 // ---------------------------------------------------------------------------
 
-/// 未归属桶的键：凭证比对全不中 / 第三方路由的事件进此桶，不做任何 UI 展示。
+/// 未归属桶的键：凭证比对全不中 / 第三方路由的事件进此桶；面板不展示，
+/// 汇总数字只出现在设置页健康区
 const UNASSIGNED_BUCKET: &str = "unassigned";
 
 /// 归属路由（模型 → 哪条凭证比对通道）
@@ -1092,390 +1309,9 @@ fn snapshot_attribution(home: &Path) -> Attribution {
     attribution
 }
 
-/// 从 offset 续读文件新增字节中的完整行，返回 (完整行, 新偏移)。
-/// 文件长度 < offset（被截断/重写）时回退为从头读；结尾不足一行的残尾不消费，
-/// 偏移停在最后一个换行之后，留待下次续读（写入方是逐行 append 的）。
-fn read_new_lines(path: &Path, offset: u64) -> std::io::Result<(Vec<String>, u64)> {
-    use std::io::{Read, Seek, SeekFrom};
-
-    let mut file = std::fs::File::open(path)?;
-    let len = file.metadata()?.len();
-    let start = if len < offset { 0 } else { offset };
-    file.seek(SeekFrom::Start(start))?;
-    let mut buf = Vec::new();
-    file.read_to_end(&mut buf)?;
-    // 只消费到最后一个换行：残尾（写入中途的行）下次再读
-    let Some(last_nl) = buf.iter().rposition(|b| *b == b'\n') else {
-        return Ok((Vec::new(), start));
-    };
-    let text = String::from_utf8_lossy(&buf[..=last_nl]);
-    let lines = text
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-        .map(str::to_string)
-        .collect();
-    Ok((lines, start + last_nl as u64 + 1))
-}
-
-/// 递归收集 sessions 目录下所有 wire.jsonl（目录不存在/不可读按空处理）
-fn collect_wire_files(dir: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Ok(file_type) = entry.file_type() else {
-            continue;
-        };
-        if file_type.is_dir() {
-            collect_wire_files(&path, out);
-        } else if file_type.is_file() && entry.file_name() == "wire.jsonl" {
-            out.push(path);
-        }
-    }
-}
-
-/// scan_with 的完整形态：Kimi home 之外并列扫描三家 harness（输入入参化）。
-/// harness 事件按扫描开头的 key 快照归属：事件携带的 key 与全部账号（不分
-/// provider）的 api_key 精确相等 → 归该账号，取不到/全不中 → 未归属桶。
-/// Kimi 路径与 scan_with 空输入时逐字节等价（行为不变）
-fn scan_full<Tz: TimeZone>(
-    scan_targets: &[(PathBuf, Attribution)],
-    harness: &HarnessInput,
-    state_path: &Path,
-    now_ms: i64,
-    tz: &Tz,
-) -> ScanView
-where
-    Tz::Offset: std::fmt::Display,
-{
-    // 时间戳溢出（实际不可能）按空结果容忍，与全模块的派生数据哲学一致
-    let Some(now_dt) = tz.timestamp_millis_opt(now_ms).single() else {
-        return ScanView::default();
-    };
-    let today = now_dt.date_naive();
-
-    let mut state = load_state(state_path);
-    for aggregator in state.buckets.values_mut() {
-        aggregator.prune(today);
-        aggregator.prune_steps(now_ms);
-    }
-
-    // 逐 home 收集 wire 文件，文件带着所属 home 的归属快照走（该 home 的事件按它归属）
-    let mut files: Vec<(PathBuf, &Attribution)> = Vec::new();
-    for (sessions_dir, attribution) in scan_targets {
-        let mut home_files = Vec::new();
-        collect_wire_files(sessions_dir, &mut home_files);
-        // 排序保证处理顺序确定（状态落盘内容可复现）
-        home_files.sort();
-        files.extend(home_files.into_iter().map(|file| (file, attribution)));
-    }
-
-    // ---- 四家 harness：文件发现与归属 key 快照（扫描开头一次）----
-    let claude_key = harness.claude_dir.as_deref().and_then(claude::auth_token);
-    let claude_files = harness
-        .claude_dir
-        .as_deref()
-        .map(claude::collect_files)
-        .unwrap_or_default();
-    let codex_keys = harness
-        .codex_dir
-        .as_deref()
-        .map(codex::auth_keys)
-        .unwrap_or_default();
-    let zcode_keys = harness
-        .zcode_dir
-        .as_deref()
-        .map(zcode::auth_keys)
-        .unwrap_or_default();
-    let codex_files = harness
-        .codex_dir
-        .as_deref()
-        .map(codex::collect_files)
-        .unwrap_or_default();
-    let zcode_files = harness
-        .zcode_dir
-        .as_deref()
-        .map(zcode::collect_files)
-        .unwrap_or_default();
-    // auth.json 实际在数据目录（~/.local/share/opencode/，实机踩坑：只查配置目录会
-    // 漏 key 全落未归属），opencode.json 在配置目录——两处候选合并喂入，数据目录优先
-    let opencode_key_dirs: Vec<PathBuf> = harness
-        .opencode_data_dirs
-        .iter()
-        .chain(harness.opencode_config_dirs.iter())
-        .cloned()
-        .collect();
-    let opencode_keys = opencode::provider_keys(&opencode_key_dirs);
-    // (事件, 归属 key)；Claude/Codex 全库一把 key，OpenCode 按消息 providerID 查
-    let mut harness_events: Vec<(UsageEvent, Option<String>)> = Vec::new();
-
-    // 已消失的文件清掉偏移：同名新文件会从头读，不会按旧偏移跳过开头
-    // （Kimi wire.jsonl 与 Claude/Codex jsonl 的偏移同住一张表，清理统一做）。
-    // 清理范围限定「本轮已扫 root 前缀」：本轮进入扫描目标的 root（scan_targets
-    // 各 sessions 目录 + harness 的 claude/codex/zcode 目录，无论是否扫到文件）
-    // 才清理其前缀下缺席的路径；root 整轮没进目标 ≠ 文件删除——停止的 WSL
-    // 发行版被 wsl_homes 过滤、exists() 探活失败的 extra_scan_dirs UNC 目录，
-    // 其前缀下既有偏移与各模型记忆条目原样保留，恢复可见后从旧偏移续扫、
-    // 不会全量重读重复计账（实锤过：WSL 抖动使 30 天窗口历史被整轮重计）。
-    // 前缀匹配按路径分量（Path::starts_with 语义），禁止裸字符串前缀
-    // （防 /tmp/x 误清 /tmp/x2）；状态键与扫描目标同源枚举（同一批
-    // to_string_lossy 产物），Windows 路径大小写一致性由此保证。
-    // 已知取舍（拍板接受）：root 长期不可达时其下真被删的文件条目休眠不清理
-    // （不占 CPU 不读盘，体积可忽略；会话文件 uuid 命名，同名撞路径实际不可能）；
-    // WSL 发行版整体卸载会留死条目，同样无害。
-    let mut disk_paths: HashSet<String> = files
-        .iter()
-        .map(|(file, _)| file.to_string_lossy().into_owned())
-        .collect();
-    disk_paths.extend(
-        claude_files
-            .iter()
-            .map(|f| f.to_string_lossy().into_owned()),
-    );
-    disk_paths.extend(codex_files.iter().map(|f| f.to_string_lossy().into_owned()));
-    disk_paths.extend(zcode_files.iter().map(|f| f.to_string_lossy().into_owned()));
-    let scanned_roots: Vec<&Path> = scan_targets
-        .iter()
-        .map(|(dir, _)| dir.as_path())
-        .chain(harness.claude_dir.as_deref())
-        .chain(harness.codex_dir.as_deref())
-        .chain(harness.zcode_dir.as_deref())
-        .collect();
-    let under_scanned_root = |path: &str| {
-        let path = Path::new(path);
-        scanned_roots.iter().any(|root| path.starts_with(root))
-    };
-    state
-        .files
-        .retain(|p, _| disk_paths.contains(p) || !under_scanned_root(p));
-    state
-        .codex_models
-        .retain(|p, _| disk_paths.contains(p) || !under_scanned_root(p));
-    state
-        .codex_totals
-        .retain(|p, _| disk_paths.contains(p) || !under_scanned_root(p));
-    state
-        .kimi_models
-        .retain(|p, _| disk_paths.contains(p) || !under_scanned_root(p));
-
-    for (path, attribution) in &files {
-        let key = path.to_string_lossy().into_owned();
-        let offset = state.files.get(&key).copied().unwrap_or(0);
-        match read_new_lines(path, offset) {
-            Ok((lines, new_offset)) => {
-                // 会话级模型记忆（随 scan-state 落盘，增量续扫跨批次保留）：
-                // usage.record / 带 model 的 step.end 推进它，供缺 model 的
-                // step.end 跟随会话实际模型归属（修 v1.10.0 直接退 CLI 兜底把
-                // DeepSeek 会话的速率采样张冠李戴到 Kimi 桶）
-                let mut session_model = state.kimi_models.get(&key).cloned();
-                for line in &lines {
-                    if let Some(event) = parse_usage_line(line) {
-                        // "unknown" 是缺 model 的占位桶，不是真实模型，不做记忆
-                        if event.model != "unknown" {
-                            session_model = Some(event.model.clone());
-                        }
-                        let bucket = attribute(&event.model, attribution);
-                        state.buckets.entry(bucket).or_default().add(&event, tz);
-                    } else if let Some(step) = parse_step_end_line(line) {
-                        if let Some(model) = &step.model {
-                            session_model = Some(model.clone());
-                        }
-                        // 归属链：step 自带 model → 会话最近所见模型 → CLI 级兜底
-                        let bucket = match step.model.as_deref().or(session_model.as_deref()) {
-                            Some(model) => attribute(model, attribution),
-                            None => attribute_cli(attribution),
-                        };
-                        state
-                            .buckets
-                            .entry(bucket)
-                            .or_default()
-                            .add_step(StepSample {
-                                ts_ms: step.ts_ms,
-                                output: step.output_tokens,
-                                duration_ms: step.duration_ms,
-                            });
-                    }
-                }
-                if let Some(model) = session_model {
-                    state.kimi_models.insert(key.clone(), model);
-                }
-                state.files.insert(key, new_offset);
-            }
-            // 单文件读失败（占用/权限）跳过：保留旧偏移，下次重试
-            Err(_) => continue,
-        }
-    }
-
-    // Claude：续读 → message.id 去重差分出账，整批共用 harness key
-    for path in &claude_files {
-        let key = path.to_string_lossy().into_owned();
-        let offset = state.files.get(&key).copied().unwrap_or(0);
-        if let Ok((lines, new_offset)) = read_new_lines(path, offset) {
-            for event in claude::settle_new_lines(&lines, &mut state.claude_ids) {
-                harness_events.push((event, claude_key.clone()));
-            }
-            state.files.insert(key, new_offset);
-        }
-    }
-
-    // Codex：续读 → 文件级模型/累计差分出账。多把候选 key（OPENAI_API_KEY /
-    // bearer_token）任一命中账号即归：命中 key 扫描开头判一次，整批共用
-    let codex_key = codex_keys
-        .iter()
-        .find(|key| {
-            harness
-                .key_accounts
-                .iter()
-                .any(|(account_key, _)| account_key == *key)
-        })
-        .cloned();
-    for path in &codex_files {
-        let key = path.to_string_lossy().into_owned();
-        let offset = state.files.get(&key).copied().unwrap_or(0);
-        if let Ok((lines, new_offset)) = read_new_lines(path, offset) {
-            let mut model = state.codex_models.get(&key).cloned();
-            let totals = state.codex_totals.entry(key.clone()).or_default();
-            for event in codex::settle_new_lines(&lines, &mut model, totals) {
-                harness_events.push((event, codex_key.clone()));
-            }
-            if let Some(model) = model {
-                state.codex_models.insert(key.clone(), model);
-            }
-            state.files.insert(key, new_offset);
-        }
-    }
-
-    // ZCode：续读 → 逐行直接出账（model-io 逐请求一行 append-only，无流式重写，
-    // 无需 Claude 式去重也无 Codex 式累计基线；字节偏移即全部状态）。
-    // 单配置一把 key：v2/config.json 全 provider 候选任一命中账号 key 即归，
-    // 扫描开头判一次，整批共用
-    let zcode_key = zcode_keys
-        .iter()
-        .find(|key| {
-            harness
-                .key_accounts
-                .iter()
-                .any(|(account_key, _)| account_key == *key)
-        })
-        .cloned();
-    for path in &zcode_files {
-        let key = path.to_string_lossy().into_owned();
-        let offset = state.files.get(&key).copied().unwrap_or(0);
-        if let Ok((lines, new_offset)) = read_new_lines(path, offset) {
-            for event in lines.iter().filter_map(|line| zcode::parse_line(line)) {
-                harness_events.push((event, zcode_key.clone()));
-            }
-            state.files.insert(key, new_offset);
-        }
-    }
-
-    // OpenCode：逐候选库只读扫描（水位 + id 去重），按消息 providerID 查 key
-    for dir in &harness.opencode_data_dirs {
-        let db_path = dir.join("opencode.db");
-        let dir_key = dir.to_string_lossy().into_owned();
-        if !db_path.is_file() {
-            state.opencode.remove(&dir_key);
-            continue;
-        }
-        let db_state = state.opencode.entry(dir_key).or_default();
-        for (event, provider) in opencode::scan_db(&db_path, db_state) {
-            let key = provider
-                .as_ref()
-                .and_then(|p| opencode_keys.get(p).cloned());
-            harness_events.push((event, key));
-        }
-    }
-
-    // harness 事件入桶：key 与账号 api_key 精确相等 → 该账号；否则未归属
-    for (event, key) in &harness_events {
-        let bucket = key
-            .as_deref()
-            .and_then(|k| {
-                harness
-                    .key_accounts
-                    .iter()
-                    .find(|(account_key, _)| account_key == k)
-                    .map(|(_, id)| id.clone())
-            })
-            .unwrap_or_else(|| UNASSIGNED_BUCKET.to_string());
-        state.buckets.entry(bucket).or_default().add(event, tz);
-    }
-
-    // 跨 harness 去重集按 48 小时裁剪（防状态膨胀；会话生命周期内足够兜住重复写）
-    let dedup_cutoff = now_ms.saturating_sub(HARNESS_DEDUP_MS);
-    state
-        .claude_ids
-        .retain(|_, entry| entry.seen_ms >= dedup_cutoff);
-    for db_state in state.opencode.values_mut() {
-        db_state.ids.retain(|_, ts| *ts >= dedup_cutoff);
-    }
-
-    state.last_scan_at = Some(now_dt.timestamp());
-    // 状态只是增量加速用，写失败退化为下次全扫，不影响本次结果
-    let _ = save_state(state_path, &state);
-
-    // 机器级最近事件时间 = 全部桶（含未归属）的 max（polling 活跃判定语义不变）
-    let machine_last_event_at = state
-        .buckets
-        .values()
-        .filter_map(|agg| agg.last_event_at)
-        .max();
-    let by_account = state
-        .buckets
-        .iter()
-        .map(|(key, agg)| (key.clone(), agg.finish(today, state.last_scan_at, now_ms)))
-        .collect();
-    ScanView {
-        machine_last_event_at,
-        by_account,
-        last_scan_at: state.last_scan_at,
-        // 空聚合器出 7 天零值模板：无桶账号页显示诚实零（daily 逐日连续契约不破）
-        empty: UsageAggregator::default().finish(today, state.last_scan_at, now_ms),
-    }
-}
-
-/// 空状态（等价首次全扫）：带当前格式版本，save_state 落盘后下次 load 不再被判为旧版
-fn fresh_state() -> ScanState {
-    ScanState {
-        version: STATE_VERSION,
-        ..Default::default()
-    }
-}
-
-/// 读扫描状态：文件不存在/损坏 → 空状态（等价首次全扫）。
-/// 旧版状态（机器级 totals 合计、无 buckets 键；或 version 与 STATE_VERSION 不一致）
-/// 整体丢弃：返回空状态即「清空聚合 + 全部文件偏移归零」，本次扫描全量重读重建分桶
-/// （拍板：旧合计不做任何保留；版本不一致 = 归属规则已变，历史按新规则重新归属）
-fn load_state(path: &Path) -> ScanState {
-    let text = match std::fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(_) => return fresh_state(),
-    };
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
-        return fresh_state();
-    };
-    if value.get("buckets").is_none() {
-        return fresh_state();
-    }
-    match serde_json::from_value::<ScanState>(value) {
-        Ok(state) if state.version == STATE_VERSION => state,
-        _ => fresh_state(),
-    }
-}
-
-/// 原子写 scan-state.json（临时文件 + rename；先删目标再 rename，与 storage::save_json 同款）
-fn save_state(path: &Path, state: &ScanState) -> Result<(), String> {
-    let dir = path.parent().unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(dir).map_err(|e| format!("创建配置目录失败: {e}"))?;
-    let json = serde_json::to_string_pretty(state).map_err(|e| format!("序列化失败: {e}"))?;
-    let tmp_path = dir.join("scan-state.json.tmp");
-    std::fs::write(&tmp_path, json).map_err(|e| format!("写入临时文件失败: {e}"))?;
-    if path.exists() {
-        std::fs::remove_file(path).map_err(|e| format!("删除旧文件失败: {e}"))?;
-    }
-    std::fs::rename(&tmp_path, path).map_err(|e| format!("重命名临时文件失败: {e}"))
-}
+// ---------------------------------------------------------------------------
+// home 发现、WSL、路径与导出
+// ---------------------------------------------------------------------------
 
 /// 解析 __secondary__ 对应的真实模型别名：环境变量 KIMI_SECONDARY_MODEL（非空）优先，
 /// 其次**默认 home** `{home}/.kimi-code/config.toml` 的 `[secondary_model].model`
@@ -1536,6 +1372,16 @@ fn is_valid_cli_home(dir: &Path) -> bool {
     dir.is_dir()
         && dir.join("sessions").is_dir()
         && (dir.join("config.toml").is_file() || dir.join("credentials").is_dir())
+}
+
+/// WSL 侧的扫描结论（健康页按状态区分「没装」「装了没运行」「在跑」）
+enum WslScan {
+    /// 没装 WSL 或没有任何已登记发行版
+    NotFound,
+    /// 有已登记发行版但都没在运行：本轮不扫（访问停止的发行版会拉起 VM）
+    Idle,
+    /// 本轮要扫的 home：路径 + 发行版名（脱敏标签）
+    Homes(Vec<(PathBuf, Option<String>)>),
 }
 
 /// WSL 侧 CLI home 发现的纯函数（wsl_root 与发行版名单入参化，可单测）：
@@ -1651,25 +1497,55 @@ fn filter_running_distros(registered: Vec<String>, running: &[String]) -> Vec<St
         .collect()
 }
 
+/// 路径第 2 个分量（`\\wsl.localhost\<发行版>\…` 的发行版名）；取不到为 None
+fn wsl_distro_label(home: &Path) -> Option<String> {
+    home.components().find_map(|component| match component {
+        std::path::Component::Prefix(_) => None,
+        other => Some(other.as_os_str().to_string_lossy().into_owned()),
+    })
+}
+
 /// WSL 侧 CLI home 发现（薄壳）：注册表拿发行版名单 + 以 \\wsl.localhost 为根调纯函数。
 /// **只扫正在运行的发行版**：访问停止发行版的 UNC 路径会把 WSL 虚拟机拉起来
 /// （2026-09-08 实机确认本机 Ubuntu 常年 Stopped，每次轮询扫描 = 一次 VM 冷启动）。
 /// wsl.exe 查询失败（None）时本轮停扫。环境变量 KIMICODEBAR_WSL_ROOT 可改写根
 /// （测试把扫描指向伪造/不存在目录做环境隔离，生产不设），改写时跳过运行态过滤——
 /// 测试根本来就不碰真实 UNC。
-fn wsl_homes() -> Vec<PathBuf> {
-    if let Some(root) = std::env::var_os("KIMICODEBAR_WSL_ROOT").map(PathBuf::from) {
-        return wsl_homes_from(&root, &wsl_distro_names());
-    }
-    let Some(running) = wsl_running_distros() else {
-        return Vec::new();
-    };
+fn wsl_homes() -> WslScan {
     let registered = wsl_distro_names();
-    let targets = filter_running_distros(registered.clone(), &running);
-    if targets.is_empty() && !registered.is_empty() {
-        tracing::info!("WSL 发行版均未在运行，本轮跳过 WSL home 扫描（不拉起停止的 VM）");
+    if registered.is_empty() {
+        return WslScan::NotFound;
     }
-    wsl_homes_from(Path::new(r"\\wsl.localhost"), &targets)
+    let targets = match std::env::var_os("KIMICODEBAR_WSL_ROOT").map(PathBuf::from) {
+        Some(root) => {
+            let homes = wsl_homes_from(&root, &registered);
+            return WslScan::Homes(label_wsl_homes(homes));
+        }
+        None => match wsl_running_distros() {
+            Some(running) => filter_running_distros(registered, &running),
+            // 查询失败：fail-closed，本轮不扫
+            None => return WslScan::Idle,
+        },
+    };
+    if targets.is_empty() {
+        tracing::info!("WSL 发行版均未在运行，本轮跳过 WSL home 扫描（不拉起停止的 VM）");
+        return WslScan::Idle;
+    }
+    WslScan::Homes(label_wsl_homes(wsl_homes_from(
+        Path::new(r"\\wsl.localhost"),
+        &targets,
+    )))
+}
+
+/// 给每个 WSL home 标上发行版名（健康页的脱敏标签）
+fn label_wsl_homes(homes: Vec<PathBuf>) -> Vec<(PathBuf, Option<String>)> {
+    homes
+        .into_iter()
+        .map(|home| {
+            let label = wsl_distro_label(&home);
+            (home, label)
+        })
+        .collect()
 }
 
 /// 扫描状态路径：{config_dir}/scan-state.json（config_dir 规则与 storage.rs 一致）
@@ -1752,5 +1628,11 @@ fn csv_num(v: Option<f64>) -> String {
     v.map(|v| v.to_string()).unwrap_or_default()
 }
 
+#[cfg(test)]
+mod coverage_tests;
+#[cfg(test)]
+mod engine_tests;
+#[cfg(test)]
+mod regression_tests;
 #[cfg(test)]
 mod tests;

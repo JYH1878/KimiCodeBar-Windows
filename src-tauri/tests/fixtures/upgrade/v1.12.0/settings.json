@@ -1,0 +1,57 @@
+{
+  "accounts": [
+    {
+      "id": "22222222-2222-4222-8222-222222222222",
+      "name": "工作号",
+      "login_method": "oauth",
+      "provider": "kimi"
+    },
+    {
+      "id": "11111111-1111-4111-8111-111111111111",
+      "name": "账号 1",
+      "login_method": "api_key",
+      "provider": "kimi"
+    },
+    {
+      "id": "33333333-3333-4333-8333-333333333333",
+      "name": "DeepSeek",
+      "login_method": "api_key",
+      "provider": "deepseek"
+    },
+    {
+      "id": "44444444-4444-4444-8444-444444444444",
+      "name": "GLM 团队",
+      "login_method": "api_key",
+      "provider": "glm",
+      "glm_team": true,
+      "glm_org": "org-upgrade-sample",
+      "glm_project": "proj-upgrade-sample"
+    },
+    {
+      "id": "55555555-5555-4555-8555-555555555555",
+      "name": "老账号",
+      "provider": "kimi"
+    }
+  ],
+  "refresh_interval_min": 5,
+  "adaptive_refresh": true,
+  "low_warn_enabled": true,
+  "warn_threshold_pct": 20.0,
+  "deepseek_warn_threshold": 5.0,
+  "autostart": true,
+  "minimal_mode": false,
+  "hotkey": "Control+Shift+K",
+  "language": "zh",
+  "theme": "system",
+  "background_image": null,
+  "background_preset": null,
+  "widget_enabled": true,
+  "widget_mode": "ball",
+  "widget_auto_hide": true,
+  "widget_opacity": 0.9,
+  "widget_account_id": "22222222-2222-4222-8222-222222222222",
+  "widget_x": 1800.5,
+  "widget_y": 120.0,
+  "widget_dock_edge": "right",
+  "extra_scan_dirs": ["D:\\UpgradeSample\\logs"]
+}

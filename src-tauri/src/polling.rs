@@ -6,6 +6,7 @@
 //! 静默按用户配置间隔；固定 = 恒按用户配置间隔。
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -196,22 +197,56 @@ fn with_account_name(multi: bool, name: &str, body: &str) -> String {
     }
 }
 
+/// 等待本地扫描的上限（见 scan_or_latest）：常态下扫描命中 180s 节流缓存、毫秒级返回；
+/// 只有首个全量扫描或卡住的来源才会等满这段时间
+const SCAN_WAIT: Duration = Duration::from_millis(2000);
+
 /// 当前应使用的轮询间隔（秒）：固定模式直接用用户配置；
 /// 自适应模式按本地用量活跃度在 1 分钟与用户配置间切换。
 /// 用量扫描自带 180s 进程内节流（local_usage::scan），1 分钟 tick 下不会每轮都读盘；
-/// 扫描线程 panic 按空结果（静默）容忍，轮询主循环不受影响
+/// 扫描线程 panic / 超时按旧结果容忍，轮询主循环不受影响
 async fn current_interval_secs() -> u64 {
     let settings = storage::load_settings().unwrap_or_default();
     let user_secs = settings.refresh_interval_secs();
     let active = if settings.adaptive_refresh {
-        let view = tokio::task::spawn_blocking(local_usage::scan)
-            .await
-            .unwrap_or_default();
+        let view = scan_or_latest(
+            local_usage::scan_in_flight(),
+            SCAN_WAIT,
+            || tokio::task::spawn_blocking(local_usage::scan),
+            || local_usage::latest_view().unwrap_or_default(),
+        )
+        .await;
         usage_active(Utc::now().timestamp_millis(), view.machine_last_event_at)
     } else {
         false
     };
     poll_interval_secs(settings.adaptive_refresh, active, user_secs)
+}
+
+/// 等一次本地扫描，最多 `budget`（纯调度逻辑，扫描任务体入参便于单测）：
+/// - 已有扫描在跑：不等也不排队，直接用最近一次完成的结果（`fallback`）；
+/// - 预算内完成：用它的结果；
+/// - 等不到（扫描卡住）或线程异常：同样回退，不重试、不积压——卡住的扫描线程
+///   自己跑完会更新缓存，下一轮自然用上。
+///
+/// 轮询主循环因此永远不会被本地扫描拖住
+async fn scan_or_latest<T, F, Fut>(
+    in_flight: bool,
+    budget: Duration,
+    scan: F,
+    fallback: impl FnOnce() -> T,
+) -> T
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<T, tokio::task::JoinError>>,
+{
+    if in_flight {
+        return fallback();
+    }
+    match tokio::time::timeout(budget, scan()).await {
+        Ok(Ok(view)) => view,
+        Ok(Err(_)) | Err(_) => fallback(),
+    }
 }
 
 /// 活跃判定纯函数：最近一次 usage.record 事件距今 ≤ 10 分钟为活跃（恰好 10 分钟算活跃）。
@@ -318,6 +353,10 @@ fn notify_reset_reminder(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::Instant;
+
     use super::*;
     use chrono::Duration;
 
@@ -427,5 +466,93 @@ mod tests {
         // 固定模式：无论活跃与否都按用户配置
         assert_eq!(poll_interval_secs(false, true, 300), 300);
         assert_eq!(poll_interval_secs(false, false, 300), 300);
+    }
+
+    // ---- 自适应活跃度取扫描结果：不被扫描拖住 ----
+
+    fn budget(ms: u64) -> std::time::Duration {
+        std::time::Duration::from_millis(ms)
+    }
+
+    /// 已有扫描在跑：不等待、不启动新扫描，直接用最近一次完成的结果
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn polling_does_not_wait_or_queue_behind_a_running_scan() {
+        let polled = AtomicBool::new(false);
+        let started = Instant::now();
+        let view = scan_or_latest(
+            true,
+            budget(30_000),
+            || {
+                polled.store(true, Ordering::SeqCst);
+                async { Ok(7u8) }
+            },
+            || 99u8,
+        )
+        .await;
+        assert_eq!(view, 99);
+        assert!(
+            !polled.load(Ordering::SeqCst),
+            "在途时不启动新扫描（不排队、不积压）"
+        );
+        assert!(started.elapsed() < budget(200));
+    }
+
+    /// 扫描卡住：只等到预算为止，回退到最近一次完成的结果；连续多轮每轮都只等一个预算，
+    /// 等不到的那次扫描就地取消，不留下任何在途任务
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn polling_falls_back_to_latest_when_scan_hangs() {
+        struct Probe(Arc<AtomicBool>);
+        impl Drop for Probe {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let cancelled = Arc::new(AtomicBool::new(false));
+        for round in 0..3 {
+            let started = Instant::now();
+            let cancelled = Arc::clone(&cancelled);
+            let view = scan_or_latest(
+                false,
+                budget(50),
+                || {
+                    let cancelled = Arc::clone(&cancelled);
+                    async move {
+                        let _probe = Probe(cancelled);
+                        std::future::pending::<Result<u8, tokio::task::JoinError>>().await
+                    }
+                },
+                || 42u8,
+            )
+            .await;
+            assert_eq!(view, 42, "第 {round} 轮：用旧结果判定活跃度");
+            assert!(
+                started.elapsed() < budget(2_000),
+                "第 {round} 轮：只等一个预算，不随轮数累加"
+            );
+            assert!(
+                cancelled.load(Ordering::SeqCst),
+                "第 {round} 轮：等不到的扫描已被取消"
+            );
+        }
+    }
+
+    /// 预算内完成用新结果；扫描线程异常退出用旧结果
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn polling_uses_fresh_scan_and_tolerates_scan_failure() {
+        let view = scan_or_latest(false, budget(5_000), || async { Ok(1u8) }, || 9u8).await;
+        assert_eq!(view, 1);
+        // 真实的任务异常：被 abort 的任务 await 得到 JoinError
+        let view = scan_or_latest(
+            false,
+            budget(5_000),
+            || {
+                let handle = tokio::spawn(async { 1u8 });
+                handle.abort();
+                handle
+            },
+            || 9u8,
+        )
+        .await;
+        assert_eq!(view, 9);
     }
 }

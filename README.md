@@ -74,6 +74,16 @@ Kimi Code 用量监控的 Windows 系统托盘工具。常驻托盘不打扰，�
 
 > 首次运行可能被 Windows SmartScreen 拦截（应用未购买代码签名证书，属开源软件常见情况）：点击"更多信息"→"仍要运行"即可。
 
+### 下载校验
+
+每个 Release 同时提供 `SHA256SUMS`（覆盖同批 NSIS 安装包与便携 ZIP）。下载安装包或便携包后，可核对文件完整性：
+
+- **PowerShell（无需额外工具）**：在下载目录执行 `Get-FileHash .\KimiCodeBar_1.14.0_x64-setup.exe -Algorithm SHA256`，与 `SHA256SUMS` 中对应文件那一行的 64 位哈希比对（不区分大小写）。
+- **Git Bash / WSL**：把下载的包与 `SHA256SUMS` 放在同一目录，运行 `sha256sum -c --ignore-missing SHA256SUMS`，输出 `OK` 即一致。
+- **仓库校验脚本**：`node scripts/release-checksums.mjs verify --dir <下载目录> --file KimiCodeBar_1.14.0_x64-setup.exe`（去掉 `--file` 则同时校验安装包与便携 ZIP 双包）。
+
+SHA256 用于核对下载文件与发布页清单一致；正式代码签名待 SignPath 获批后接入，详见 [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md)。
+
 ## 使用指南
 
 ### 首次配置（二选一）
@@ -117,7 +127,7 @@ Kimi Code 的按量付费钱包：订阅额度用完后，可用预存余额继�
 
 ## 从源码构建
 
-前置：[Rust](https://rustup.rs/)（1.77+）、[Node.js](https://nodejs.org/)（18+）
+前置：[Rust](https://rustup.rs/)（1.77+）、[Node.js](https://nodejs.org/)（18+；**运行前端单测需 Node 24.15+**，锁定的 `jsdom` 31 在 Node 24 系列要求 ≥24.15，CI 使用 Node 24）
 
 ```bash
 git clone https://github.com/JYH1878/KimiCodeBar-Windows.git
@@ -131,6 +141,9 @@ npx tauri build       # 产出 NSIS 安装包与便携 exe（src-tauri/target/re
 运行测试：
 
 ```bash
+npm run lint          # ESLint
+npm test              # Vitest：React 组件 + 真实 IPC 封装 + Rust 序列化契约样本
+npm run build         # tsc 类型检查 + vite build
 cd src-tauri && cargo test
 ```
 
@@ -146,10 +159,10 @@ cd src-tauri && cargo test
 
 ## 工程与质量
 
-- **CI 门禁**：每次 push / PR 自动执行 `cargo fmt --check`、`cargo clippy -D warnings`、ESLint、`cargo test`（[工作流](.github/workflows/ci.yml)）
-- **测试策略**：470+ 单元/集成测试，重点覆盖用量响应的防御性解析（字段缺失、proto3 省略、字段别名、金额单位换算）、OAuth 流程纯逻辑、版本比较、配置读写回环；真实 API 响应脱敏后作为 fixture 常驻回归
+- **CI 门禁**：每次 push / PR 自动执行 ESLint、`npm test`（Vitest）、`npm run build`、`cargo fmt --check`、`cargo clippy -D warnings`、`cargo test`（[工作流](.github/workflows/ci.yml)）
+- **测试策略**：560+ Rust 单元/集成测试 + 42 项前端组件 / IPC / 契约测试，重点覆盖用量响应的防御性解析（字段缺失、proto3 省略、字段别名、金额单位换算）、刷新故障隔离、本地日志去重与升级保留、OAuth 流程纯逻辑、配置读写回环；真实 API 响应与 Rust serde 序列化脱敏后作为 fixture 常驻回归
 - **Dependabot**：每周自动检查 npm / cargo / GitHub Actions 依赖升级并开 PR
-- **自动发版**：打 `v*` tag → CI 自动构建 NSIS 安装包与便携 zip → 生成 Release 草稿，人工确认后发布（[工作流](.github/workflows/release.yml)）
+- **自动发版**：打 `v*` tag → CI 自动构建 NSIS 安装包、便携 zip 与 `SHA256SUMS` → 生成 Release 草稿，人工确认后发布（[工作流](.github/workflows/release.yml)）
 
 ## 参与贡献
 

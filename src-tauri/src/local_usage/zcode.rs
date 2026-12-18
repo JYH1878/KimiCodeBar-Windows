@@ -2,8 +2,7 @@
 //! 由 local_usage.rs 的扫描编排调用；本文件只含纯函数与文件读取，状态归父模块。
 //!
 //! 数据源：`cli/rollout/model-io-sess_*.jsonl`——每个完成的 API 请求追加一行
-//! （append-only、实测零重复行，去重完全交给父模块的文件字节偏移，无 Claude 式
-//! message.id 去重也无 Codex 式累计基线）。行结构实测样例（request/response
+//! （按文件偏移续读，跨文件按请求与尝试去重）。行结构实测样例（request/response
 //! 正文压缩，字段路径与线上一致）：
 //! `{"completedAt":"2026-08-29T00:49:43.472Z","requestId":"…","attempt":1,
 //!   "model":{"modelId":"GLM-5.3-Flash","providerId":"builtin:bigmodel-coding-plan"},
@@ -18,19 +17,29 @@
 //! inputTokens + outputTokens` 恒成立；旧版按字段名四项相加曾虚高约 1.9 倍。
 //!
 //! 归属 key：`v2/config.json` 的 `provider.<id>.options.apiKey`（多 provider 全量
-//! 收集、去重保序；任一把命中账号登记 key 即归，与 Claude/Codex 同通道）。
-//! 会话权威数据在 `cli/db/db.sqlite`（v2 形态，逆向 schema 成本高已拍板不碰），
-//! rollout jsonl 是官方落盘的逐请求镜像，作扫描源足够；若 ZCode 未来清理旧
-//! rollout 文件，增量窗口内的统计不受影响（已消失文件的偏移由父模块统一清理）。
+//! 按事件的 providerId 查找，只有唯一命中账号时归属）。
+//! 逐调用数据库由 zcode_db 只读扫描，镜像按调用谱系一对一核销。
+//! cli/log 下的 SDK 完成事件还可补齐搜索、网页处理等未写入数据库的调用。
 
 use std::path::{Path, PathBuf};
 
+use super::lines::{Parsed, UnrecognizedKind};
 use super::UsageEvent;
 
 /// 归属 key 采集：`v2/config.json` 顶层 `provider` 表各段的 `options` 下 apiKey
 /// 字段（trim 后空白按未配置；去重保序）。文件缺失/损坏/无 provider 表容忍为空
-pub(super) fn auth_keys(zcode_dir: &Path) -> Vec<String> {
-    let mut keys = Vec::new();
+#[cfg(test)]
+fn auth_keys(dir: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    for key in provider_keys(dir).into_values() {
+        if !out.contains(&key) {
+            out.push(key);
+        }
+    }
+    out
+}
+pub(super) fn provider_keys(zcode_dir: &Path) -> std::collections::BTreeMap<String, String> {
+    let mut keys = std::collections::BTreeMap::new();
     let Ok(text) = std::fs::read_to_string(zcode_dir.join("v2").join("config.json")) else {
         return keys;
     };
@@ -40,15 +49,15 @@ pub(super) fn auth_keys(zcode_dir: &Path) -> Vec<String> {
     let Some(providers) = json.get("provider").and_then(|p| p.as_object()) else {
         return keys;
     };
-    for def in providers.values() {
+    for (name, def) in providers {
         if let Some(key) = def
             .get("options")
             .and_then(|o| o.get(api_key_field()))
             .and_then(|v| v.as_str())
         {
             let key = key.trim();
-            if !key.is_empty() && !keys.iter().any(|k| k == key) {
-                keys.push(key.to_string());
+            if !key.is_empty() {
+                keys.insert(name.clone(), key.to_string());
             }
         }
     }
@@ -61,70 +70,185 @@ fn api_key_field() -> &'static str {
     "apiKey"
 }
 
-/// 收集 `cli/rollout/` 平铺目录下的 .jsonl（只收顶层文件，排序保证处理顺序确定）
-pub(super) fn collect_files(zcode_dir: &Path) -> Vec<PathBuf> {
+/// 收集 `cli/rollout/` 平铺目录下的 .jsonl和 workflow 下的 model-io 明细
+#[cfg(test)]
+fn collect_files(dir: &Path) -> Vec<PathBuf> {
+    discover(dir).0
+}
+pub(super) fn discover(dir: &Path) -> (Vec<PathBuf>, bool) {
     let mut files = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(zcode_dir.join("cli").join("rollout")) {
-        for entry in entries.flatten() {
+    let mut failed = false;
+    let mut stack = vec![(dir.join("cli/rollout"), 0), (dir.join("cli/log"), 0)];
+    while let Some((root, depth)) = stack.pop() {
+        let entries = match std::fs::read_dir(root) {
+            Ok(entries) => entries,
+            Err(e) if depth == 0 && e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                failed = true;
+                continue;
+            }
+        };
+        for item in entries {
+            let Ok(entry) = item else {
+                failed = true;
+                continue;
+            };
+            let Ok(meta) = entry.metadata() else {
+                failed = true;
+                continue;
+            };
+            #[cfg(windows)]
+            if std::os::windows::fs::MetadataExt::file_attributes(&meta) & 0x400 != 0 {
+                continue;
+            }
+            if meta.is_symlink() {
+                continue;
+            }
             let path = entry.path();
-            if path.is_file() && path.extension().and_then(|e| e.to_str()) == Some("jsonl") {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if meta.is_dir() && (depth > 0 || name == "workflows" || name == "subagents") {
+                if depth < 16 {
+                    stack.push((path, depth + 1));
+                } else {
+                    failed = true;
+                }
+            } else if meta.is_file()
+                && name.ends_with(".jsonl")
+                && (depth == 0 || name.starts_with("model-io-"))
+            {
                 files.push(path);
             }
         }
     }
     files.sort();
-    files
+    (files, failed)
 }
 
-/// 解析单行 model-io：有 `response.usage` 才算完成的消耗事件（缺 usage 的行
-/// 本身没记消耗，非标签缺失，直接跳过）；缺/坏 completedAt 无法定位日期，丢弃；
-/// 缺 model.modelId 计 "unknown" 桶（与 Kimi 解析同策略）
-pub(super) fn parse_line(line: &str) -> Option<UsageEvent> {
-    #[derive(serde::Deserialize)]
-    struct Line {
-        #[serde(default, rename = "completedAt")]
-        completed_at: Option<String>,
-        #[serde(default)]
-        model: Option<ModelInfo>,
-        #[serde(default)]
-        response: Option<Response>,
+pub(super) struct Record {
+    pub revisit: bool,
+    pub sdk: bool,
+    pub database_id: Option<String>,
+    pub event: UsageEvent,
+    pub provider: Option<String>,
+    pub request: Option<String>,
+    pub attempt: Option<u64>,
+    pub link: Option<String>,
+    pub span: Option<String>,
+}
+pub(super) fn parse_line_classified(line: &str) -> Parsed<Record> {
+    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(line) else {
+        return Parsed::Unrecognized(UnrecognizedKind::InvalidJson);
+    };
+    let mut span = None;
+    let mut sdk = false;
+    if let Some(kind) = value.get("event").and_then(|k| k.as_str()) {
+        if !matches!(
+            kind,
+            "model.sdk.stream.completed" | "model.sdk.generate.completed"
+        ) {
+            return Parsed::NonUsage;
+        }
+        sdk = true;
+        span = value["spanId"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let context = value["context"].take();
+        value["response"] = serde_json::json!({"usage":context["usage"]});
+        value["model"] =
+            serde_json::json!({"modelId":context["modelId"],"providerId":context["providerId"]});
+        value["attempt"] = context["attempt"].clone();
+        value["requestId"] = context["requestId"].clone();
+        value["completedAt"] = value["timestamp"].take();
     }
-    #[derive(serde::Deserialize)]
-    struct ModelInfo {
-        #[serde(default, rename = "modelId")]
-        id: Option<String>,
+    let Some(usage) = value
+        .get("response")
+        .and_then(|response| response.get("usage"))
+        .filter(|usage| usage.is_object())
+    else {
+        return Parsed::NonUsage;
+    };
+    let completed_at = value.get("completedAt").and_then(|ts| ts.as_str());
+    let Some(ts_ms) = completed_at
+        .and_then(|ts| chrono::DateTime::parse_from_rfc3339(ts.trim()).ok())
+        .map(|dt| dt.timestamp_millis())
+    else {
+        return Parsed::Unrecognized(if completed_at.is_none() {
+            UnrecognizedKind::MissingTime
+        } else {
+            UnrecognizedKind::Malformed
+        });
+    };
+    // 数值字段缺失按 0；存在但不是非负整数（字段损坏）→ 未识别
+    let mut fields = [0u64; 3];
+    for (slot, name) in fields
+        .iter_mut()
+        .zip(["inputTokens", "outputTokens", "cacheReadTokens"])
+    {
+        match usage.get(name) {
+            None => {}
+            Some(value) => match value.as_u64() {
+                Some(number) => *slot = number,
+                None => return Parsed::Unrecognized(UnrecognizedKind::Malformed),
+            },
+        }
     }
-    #[derive(serde::Deserialize)]
-    struct Response {
-        #[serde(default)]
-        usage: Option<Usage>,
-    }
-    #[derive(Default, serde::Deserialize)]
-    struct Usage {
-        #[serde(default, rename = "inputTokens")]
-        input: u64,
-        #[serde(default, rename = "outputTokens")]
-        output: u64,
-        #[serde(default, rename = "cacheReadTokens")]
-        cache_read: u64,
-    }
-
-    let line: Line = serde_json::from_str(line).ok()?;
-    let usage = line.response.and_then(|r| r.usage)?;
-    let ts_ms = chrono::DateTime::parse_from_rfc3339(line.completed_at?.trim())
-        .ok()?
-        .timestamp_millis();
-    Some(UsageEvent {
+    let [input, output, cache_read] = fields;
+    let Some(tokens) = input.checked_add(output).filter(|_| cache_read <= input) else {
+        return Parsed::Unrecognized(UnrecognizedKind::Malformed);
+    };
+    let mut history = super::history::Identity::new("zcode", "", value["sessionId"].as_str());
+    history.input = usage["inputTokens"].as_u64();
+    history.output = usage["outputTokens"].as_u64();
+    history.cache = usage["cacheReadTokens"].as_u64();
+    let event = UsageEvent {
         ts_ms,
-        model: line
-            .model
-            .and_then(|m| m.id)
-            .unwrap_or_else(|| "unknown".to_string()),
-        tokens: usage.input + usage.output,
+        model: value
+            .get("model")
+            .and_then(|model| model.get("modelId"))
+            .and_then(|id| id.as_str())
+            .unwrap_or("unknown")
+            .to_string(),
+        tokens,
         // 缓存命中率分子/分母：inputTokens 已含缓存读（见模块头），cacheReadTokens 是明细
-        cache_read: usage.cache_read,
-        input_total: usage.input,
+        cache_read,
+        input_total: input,
+        history,
+    };
+    let link = super::zcode_db::lineage(
+        [
+            value["sessionId"].as_str(),
+            value["turnId"].as_str(),
+            value["traceId"].as_str(),
+            value["model"]["providerId"].as_str(),
+        ],
+        span.as_deref(),
+        &event,
+    );
+    Parsed::Usage(Record {
+        revisit: false,
+        sdk,
+        database_id: None,
+        provider: value["model"]["providerId"].as_str().map(str::to_owned),
+        request: value["requestId"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned),
+        attempt: value["attempt"].as_u64(),
+        event,
+        link,
+        span,
     })
+}
+
+/// 解析单行：仅用量事件返回 Some（测试专用：既有入口，语义不变）
+#[cfg(test)]
+pub(super) fn parse_line(line: &str) -> Option<UsageEvent> {
+    match parse_line_classified(line) {
+        Parsed::Usage(event) => Some(event.event),
+        _ => None,
+    }
 }
 
 #[cfg(test)]

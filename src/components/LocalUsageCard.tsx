@@ -14,9 +14,21 @@ const MAX_BAR_H = 34;
  * 中英文案通用（K/M 缩写两种语言下含义一致）。
  */
 export function formatTokens(n: number): string {
+  if (n >= 1_000_000_000) return `${(n / 1_000_000_000).toFixed(2)}B`;
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
   if (n >= 1_000) return `${(n / 1_000).toFixed(1)}K`;
   return String(n);
+}
+
+/**
+ * 本地 token 数的展示文案（实测零规则）：只有这轮扫描覆盖完整（measured=true）时
+ * 0 才是「确实没用」；覆盖不完整时账本只是下界——大于 0 写成「≥N」，等于 0 写「—」。
+ * measured 缺省 / null（旧版本后端，或还没完成过扫描）保持原样显示。
+ */
+export function localTokensText(tokens: number, measured: boolean | null | undefined, ambiguous = false): string {
+  if (ambiguous) return tokens > 0 ? `≈${formatTokens(tokens)}` : "—";
+  if (measured === false) return tokens > 0 ? `≥${formatTokens(tokens)}` : "—";
+  return formatTokens(tokens);
 }
 
 /**
@@ -108,11 +120,13 @@ export function LocalUsageCard({ stats, history }: LocalUsageCardProps) {
       <div className="usage-head">
         <span className="usage-title">{t("localUsage.title")}</span>
         <span className="local-yesterday">
-          {t("localUsage.yesterday", { tokens: formatTokens(stats.yesterday_tokens) })}
+          {t("localUsage.yesterday", {
+            tokens: localTokensText(stats.yesterday_tokens, stats.measured, stats.ambiguous_pairing),
+          })}
         </span>
       </div>
       <div className="local-today-row">
-        <span className="local-tokens">{formatTokens(stats.today_tokens)}</span>
+        <span className="local-tokens" title={stats.today_tokens > 0 ? String(stats.today_tokens) : undefined}>{localTokensText(stats.today_tokens, stats.measured, stats.ambiguous_pairing)}</span>
         <span className="local-today-label">{t("localUsage.today")}</span>
         {quotaPct !== null && (
           <span className="local-today-quota">
@@ -120,6 +134,8 @@ export function LocalUsageCard({ stats, history }: LocalUsageCardProps) {
           </span>
         )}
       </div>
+      {/* 这轮有本地来源没读到：数字只是下界，明说而不是让人把偏小的数当真 */}
+      {stats.measured === false && <p className="local-models">{t(stats.ambiguous_pairing ? "localUsage.pairingHint" : "localUsage.partialHint")}</p>}
       {stats.today_cache_hit_rate !== null && stats.today_cache_hit_rate !== undefined && (
         <p className="local-models">
           {t("localUsage.todayCacheHitRate", {
@@ -147,7 +163,7 @@ export function LocalUsageCard({ stats, history }: LocalUsageCardProps) {
               height={h}
               rx={3}
             >
-              <title>{`${d.date}: ${formatTokens(d.tokens)}${d.cache_hit_rate !== null && d.cache_hit_rate !== undefined ? ` · ${t("localUsage.cacheHitRateShort", { pct: (d.cache_hit_rate * 100).toFixed(1) })}` : ""}`}</title>
+              <title>{`${d.date}: ${localTokensText(d.tokens, stats.measured, stats.ambiguous_pairing)}${d.tokens > 0 ? ` (${d.tokens})` : ""}${d.cache_hit_rate !== null && d.cache_hit_rate !== undefined ? ` · ${t("localUsage.cacheHitRateShort", { pct: (d.cache_hit_rate * 100).toFixed(1) })}` : ""}`}</title>
             </rect>
           );
         })}
