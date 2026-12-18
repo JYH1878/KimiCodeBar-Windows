@@ -76,13 +76,13 @@ Kimi Code 用量监控的 Windows 系统托盘工具。常驻托盘不打扰，�
 
 ### 下载校验
 
-每个 Release 同时提供 `SHA256SUMS`（覆盖同批 NSIS 安装包与便携 ZIP）。下载安装包或便携包后，可核对文件完整性：
+在 GitHub 发布页找到下载的文件，点击文件名右侧的复制按钮获取完整的 SHA-256。在下载目录打开 PowerShell，运行以下命令（便携版请换成对应的 ZIP 文件名）。
 
-- **PowerShell（无需额外工具）**：在下载目录执行 `Get-FileHash .\KimiCodeBar_1.13.0_x64-setup.exe -Algorithm SHA256`，与 `SHA256SUMS` 中对应文件那一行的 64 位哈希比对（不区分大小写）。
-- **Git Bash / WSL**：把下载的包与 `SHA256SUMS` 放在同一目录，运行 `sha256sum -c --ignore-missing SHA256SUMS`，输出 `OK` 即一致。
-- **仓库校验脚本**：`node scripts/release-checksums.mjs verify --dir <下载目录> --file KimiCodeBar_1.13.0_x64-setup.exe`（去掉 `--file` 则同时校验安装包与便携 ZIP 双包）。
+```powershell
+Get-FileHash .\KimiCodeBar_1.13.0_x64-setup.exe -Algorithm SHA256
+```
 
-SHA256 用于核对下载文件与发布页清单一致；正式代码签名待 SignPath 获批后接入，详见 [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md)。
+将结果与 GitHub 显示的 64 位哈希值比对，忽略大小写和 `sha256:` 前缀。正式代码签名待 SignPath 获批后接入，详见 [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md)。
 
 ## 使用指南
 
@@ -162,7 +162,7 @@ cd src-tauri && cargo test
 - **CI 门禁**：每次 push / PR 自动执行 ESLint、`npm test`（Vitest）、`npm run build`、`cargo fmt --check`、`cargo clippy -D warnings`、`cargo test`（[工作流](.github/workflows/ci.yml)）
 - **测试策略**：560+ Rust 单元/集成测试 + 42 项前端组件 / IPC / 契约测试，重点覆盖用量响应的防御性解析（字段缺失、proto3 省略、字段别名、金额单位换算）、刷新故障隔离、本地日志去重与升级保留、OAuth 流程纯逻辑、配置读写回环；真实 API 响应与 Rust serde 序列化脱敏后作为 fixture 常驻回归
 - **Dependabot**：每周自动检查 npm / cargo / GitHub Actions 依赖升级并开 PR
-- **自动发版**：打 `v*` tag → CI 自动构建 NSIS 安装包、便携 zip 与 `SHA256SUMS` → 生成 Release 草稿，人工确认后发布（[工作流](.github/workflows/release.yml)）
+- **自动发版**：打 `v*` tag → CI 构建并校验 NSIS 安装包和便携 ZIP → 生成 Release 草稿，人工确认后发布（[工作流](.github/workflows/release.yml)）
 
 ## 参与贡献
 

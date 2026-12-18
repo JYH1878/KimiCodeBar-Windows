@@ -57,7 +57,7 @@ jobs:
           Get-AuthenticodeSignature "src-tauri/target/release/kimicodebar.exe", $setup |
             Select-Object Path, Status, StatusMessage | Format-List
 
-      # 对同次构建的最终文件名与字节生成 SHA256SUMS，并在上传前独立重算校验。
+      # 对同次构建的最终文件名与字节生成 SHA256SUMS，并独立重算校验。清单仅供构建使用。
       # 注意：接入代码签名后，必须先完成签名再运行本步，否则签名会改变文件字节使哈希失效。
       - name: 生成并校验 SHA256SUMS
         shell: pwsh
@@ -70,10 +70,9 @@ jobs:
 
       # 显式 draft: true——softprops 默认 draft:false 会把 tauri-action 建的草稿直接发布，
       # 「核对草稿再 Publish」闸门会名存实亡（v1.2.1 踩过，2026-08-19）
-      - name: 上传便携版与 SHA256SUMS 到 Release
+      - name: 上传便携版到 Release
         uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3
         with:
           files: |
             src-tauri/target/release/KimiCodeBar_*_x64-portable.zip
-            src-tauri/target/release/SHA256SUMS
           draft: true

@@ -74,13 +74,13 @@ Requirements: Windows 10 1809+ / Windows 11; WebView2 Runtime (preinstalled on W
 
 ### Download verification
 
-Every release ships `SHA256SUMS` covering the NSIS installer and portable zip built in the same run:
+Copy the full SHA-256 digest beside the matching asset on the GitHub release page. Run this command in your download folder, substituting the ZIP filename for the portable edition.
 
-- **PowerShell (built-in)**: run `Get-FileHash .\KimiCodeBar_1.13.0_x64-setup.exe -Algorithm SHA256` in your download folder and compare the 64-character hash (case-insensitive) with the matching line in `SHA256SUMS`.
-- **Git Bash / WSL**: place the downloaded package(s) and `SHA256SUMS` in the same folder and run `sha256sum -c --ignore-missing SHA256SUMS`; each verified file prints `OK`.
-- **Repository script**: `node scripts/release-checksums.mjs verify --dir <download-dir> --file KimiCodeBar_1.13.0_x64-setup.exe` (omit `--file` to verify both the installer and portable zip).
+```powershell
+Get-FileHash .\KimiCodeBar_1.13.0_x64-setup.exe -Algorithm SHA256
+```
 
-SHA-256 checks download integrity against the release manifest. Authenticode code signing is pending SignPath approval — see [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md).
+Compare the 64 hexadecimal digits, ignoring case and the `sha256:` prefix. Authenticode code signing is pending SignPath approval — see [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md).
 
 ## Usage
 
@@ -169,7 +169,7 @@ cd src-tauri && cargo test
 - **CI gates**: every push / PR runs ESLint, `npm test` (Vitest), `npm run build`, `cargo fmt --check`, `cargo clippy -D warnings` and `cargo test` ([workflow](.github/workflows/ci.yml))
 - **Test strategy**: 560+ Rust unit/integration tests + 42 frontend component / IPC / contract tests covering defensive API parsing (missing fields, proto3 omissions, field aliases, currency unit conversion), refresh fault isolation, local log dedup and upgrade preservation, OAuth flow logic and storage round-trips; sanitized real API responses and Rust serde serialization are kept as regression fixtures
 - **Dependabot**: weekly PRs for npm / cargo / GitHub Actions updates
-- **Automated releases**: pushing a `v*` tag builds the NSIS installer, portable zip and `SHA256SUMS` in CI and drafts a GitHub Release ([workflow](.github/workflows/release.yml))
+- **Automated releases**: pushing a `v*` tag builds and verifies the NSIS installer and portable ZIP in CI and drafts a GitHub Release ([workflow](.github/workflows/release.yml))
 
 ## Contributing
 
