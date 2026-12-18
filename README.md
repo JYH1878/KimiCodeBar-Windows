@@ -78,9 +78,9 @@ Kimi Code 用量监控的 Windows 系统托盘工具。常驻托盘不打扰，�
 
 每个 Release 同时提供 `SHA256SUMS`（覆盖同批 NSIS 安装包与便携 ZIP）。下载安装包或便携包后，可核对文件完整性：
 
-- **PowerShell（无需额外工具）**：在下载目录执行 `Get-FileHash .\KimiCodeBar_1.14.0_x64-setup.exe -Algorithm SHA256`，与 `SHA256SUMS` 中对应文件那一行的 64 位哈希比对（不区分大小写）。
+- **PowerShell（无需额外工具）**：在下载目录执行 `Get-FileHash .\KimiCodeBar_1.13.0_x64-setup.exe -Algorithm SHA256`，与 `SHA256SUMS` 中对应文件那一行的 64 位哈希比对（不区分大小写）。
 - **Git Bash / WSL**：把下载的包与 `SHA256SUMS` 放在同一目录，运行 `sha256sum -c --ignore-missing SHA256SUMS`，输出 `OK` 即一致。
-- **仓库校验脚本**：`node scripts/release-checksums.mjs verify --dir <下载目录> --file KimiCodeBar_1.14.0_x64-setup.exe`（去掉 `--file` 则同时校验安装包与便携 ZIP 双包）。
+- **仓库校验脚本**：`node scripts/release-checksums.mjs verify --dir <下载目录> --file KimiCodeBar_1.13.0_x64-setup.exe`（去掉 `--file` 则同时校验安装包与便携 ZIP 双包）。
 
 SHA256 用于核对下载文件与发布页清单一致；正式代码签名待 SignPath 获批后接入，详见 [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md)。
 

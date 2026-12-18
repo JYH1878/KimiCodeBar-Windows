@@ -76,9 +76,9 @@ Requirements: Windows 10 1809+ / Windows 11; WebView2 Runtime (preinstalled on W
 
 Every release ships `SHA256SUMS` covering the NSIS installer and portable zip built in the same run:
 
-- **PowerShell (built-in)**: run `Get-FileHash .\KimiCodeBar_1.14.0_x64-setup.exe -Algorithm SHA256` in your download folder and compare the 64-character hash (case-insensitive) with the matching line in `SHA256SUMS`.
+- **PowerShell (built-in)**: run `Get-FileHash .\KimiCodeBar_1.13.0_x64-setup.exe -Algorithm SHA256` in your download folder and compare the 64-character hash (case-insensitive) with the matching line in `SHA256SUMS`.
 - **Git Bash / WSL**: place the downloaded package(s) and `SHA256SUMS` in the same folder and run `sha256sum -c --ignore-missing SHA256SUMS`; each verified file prints `OK`.
-- **Repository script**: `node scripts/release-checksums.mjs verify --dir <download-dir> --file KimiCodeBar_1.14.0_x64-setup.exe` (omit `--file` to verify both the installer and portable zip).
+- **Repository script**: `node scripts/release-checksums.mjs verify --dir <download-dir> --file KimiCodeBar_1.13.0_x64-setup.exe` (omit `--file` to verify both the installer and portable zip).
 
 SHA-256 checks download integrity against the release manifest. Authenticode code signing is pending SignPath approval — see [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md).
 
