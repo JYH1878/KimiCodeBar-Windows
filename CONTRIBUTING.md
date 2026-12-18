@@ -10,7 +10,7 @@
 
 ## 本地开发
 
-前置：[Rust](https://rustup.rs/)（1.77+）、[Node.js](https://nodejs.org/)（18+）
+前置：[Rust](https://rustup.rs/)（稳定版）、[Node.js](https://nodejs.org/)（建议 24.15+，与前端测试环境一致）
 
 ```bash
 git clone https://github.com/JYH1878/KimiCodeBar-Windows.git
@@ -23,13 +23,14 @@ npm run tauri dev     # 开发模式（Vite 热更新 + 托盘应用）
 ## 提交前必过的检查（CI 同样会跑）
 
 ```bash
+npm test            # 前端测试
 npm run lint        # ESLint（前端）
 npm run build       # tsc 类型检查 + vite 构建
 
 cd src-tauri
 cargo fmt --check   # Rust 格式
-cargo clippy --all-targets -- -D warnings   # Rust lint
-cargo test          # 单元/集成测试
+cargo clippy --all-targets --locked -- -D warnings   # Rust lint
+cargo test --locked # 单元/集成测试
 ```
 
 改动 Rust 代码请同步补充/更新测试（解析类逻辑必须有 fixture 测试）；改动前端请保证 `npm run build` 零警告。
@@ -42,4 +43,4 @@ cargo test          # 单元/集成测试
 
 ## 发版流程（仅维护者）
 
-`npm run bump -- X.Y.Z` 一键同步四处版本号（含 Cargo.lock）→ 提交推送 → `git tag vX.Y.Z && git push origin vX.Y.Z` → CI 自动构建并在 Releases 生成草稿 → 人工检查发布 → Publish 后运行 `npm run bump-bucket -- X.Y.Z` 更新 [scoop-bucket](https://github.com/JYH1878/scoop-bucket) 清单（winget 已上架：还需同步更新 `packaging/winget/` 清单并给 winget-pkgs 提更新 PR）。
+`npm run bump -- X.Y.Z` 一键同步四处版本号（含 Cargo.lock）→ `npm install` 同步 package-lock.json → 核对五处版本号 → 提交推送 → `git tag vX.Y.Z && git push origin vX.Y.Z` → CI 自动构建并在 Releases 生成草稿 → 人工检查发布 → Publish 后运行 `npm run bump-bucket -- X.Y.Z` 更新 [scoop-bucket](https://github.com/JYH1878/scoop-bucket) 清单（winget 已上架：还需同步更新 `packaging/winget/` 清单并给 winget-pkgs 提更新 PR）。

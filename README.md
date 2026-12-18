@@ -23,7 +23,8 @@ Kimi Code 用量监控的 Windows 系统托盘工具。常驻托盘不打扰，�
 - **双窗口用量**：7 天窗口 + 5 小时窗口的已用百分比、剩余量、重置倒计时
 - **桌面悬浮组件**：在设置中选择 Orbit 单轨仪表或紧凑双轨。Orbit 默认显示当前账号最紧张的额度窗口，可指定窗口。双轨显示 5 小时和 7 天剩余额度，余额账号显示金额。向屏幕左、右或顶部工作区边缘拖动可收起，移入展开、移出收起，点击打开面板。支持账号选择、不透明度和全屏自动隐藏，默认关闭。
 - **月度总量**：Kimi + Code 每月总用量分列显示（设置中粘贴一次网页 refresh_token，插件自动续期）
-- **本地消耗统计**：扫描本地 `wire.jsonl` 会话日志，按天统计 token 消耗（今日/昨日 + 近 7 天柱状图 + 今日分模型占比 + 近 10 分钟输出速率 + 缓存命中率），不依赖 API；多账号各自独立统计（按 CLI 凭证自动归属，支持 `KIMI_CODE_HOME` 多开的全部 `~/.kimi-code-*` 配置目录）；并接入 Claude Code、Codex、OpenCode、ZCode（智谱自家 CLI）的本地日志，按各家配置的 API key 精确归属到已登记账号；同一账号在不同工具挂的多把 key 可在设置页登记为「额外 Key」（每账号最多 5 把）汇总归属——所有 key 只在内存比对，不落盘、不用于任何网络请求；并自动发现本机 WSL 发行版内的 Kimi Code home（读注册表发行版名，扫 `\\wsl.localhost\<distro>\home\*\.kimi-code` 与 `root\.kimi-code`，同规则按凭证归属，无需设置）；GLM 账号同口径统计（Kimi Code 自定义 provider 段的 key 与 ZCode 的 Coding Plan key 均与账号登记 key 匹配归属，升级后自动全量重扫把历史消耗归位）
+- **本地 Token 统计**：按账号查看今日、昨日、近 7 天趋势和模型用量。支持 Kimi Code、Claude Code、Codex、OpenCode 和 ZCode，包括可识别的子代理与工作流调用。支持多个 Kimi Code 目录和运行中的 WSL 发行版。可在设置中为每个账号登记最多 5 把额外 Key，供本地归属匹配。
+- **消耗明细**：打开「设置 → 数据来源与健康状态 → 消耗明细」，按账号、工具或日期筛选，点击会话查看逐笔用量。已入账的记录在原始日志清理后仍可查询。首次导入依赖当时可读取的日志。
 - **用量趋势**：近 24 小时双线折线图（7 天 / 5 小时）。横轴使用本地时间，悬停或用方向键可查看采样时间及两项已用额度。连续采样间隔超过 30 分钟时以斜纹标出缺口并断开折线。历史记录保存在本地。详情页「今日」后标注官方周额度已用百分比的当日增量（Kimi / GLM）。
 - **会员与钱包**：显示会员档位（Andante / Moderato / Allegretto / Allegro）与加油包（Booster）钱包余额、月度用量
 - **多账号**：最多 10 个账号，面板左右翻页（像手机桌面）一页一个账号；滚轮 / 拖拽 / 点圆点翻页，末尾「+」快捷添加，设置页集中管理（改名 / 排序 / 删除）。旧版单账号数据自动迁移为「账号 1」，升级无感
@@ -123,11 +124,11 @@ Kimi Code 的按量付费钱包：订阅额度用完后，可用预存余额继�
 
 **我的数据会被上传到别处吗？**
 
-不会。所有凭证与配置仅存本机（API Key 在 Windows 凭据管理器，其余在 `%APPDATA%\KimiCodeBar\`）。网络请求只发往：`api.kimi.com`（用量）、`auth.kimi.com`（授权）、`api.deepseek.com`（DeepSeek 余额，仅当配置了 DeepSeek 账号）、`open.bigmodel.cn`（GLM 额度，仅当配置了 GLM 账号）、`api.github.com`（更新检查）。详见 [PRIVACY.md](PRIVACY.md)（隐私政策）与 [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md)（代码签名政策）。
+本地用量记录保存在你的电脑上。凭据存储、服务请求和诊断导出详见 [隐私政策](PRIVACY.md)。
 
 ## 从源码构建
 
-前置：[Rust](https://rustup.rs/)（1.77+）、[Node.js](https://nodejs.org/)（18+；**运行前端单测需 Node 24.15+**，锁定的 `jsdom` 31 在 Node 24 系列要求 ≥24.15，CI 使用 Node 24）
+前置：[Rust](https://rustup.rs/)（稳定版）、[Node.js](https://nodejs.org/)（18+；**运行前端单测需 Node 24.15+**，锁定的 `jsdom` 31 在 Node 24 系列要求 ≥24.15，CI 使用 Node 24）
 
 ```bash
 git clone https://github.com/JYH1878/KimiCodeBar-Windows.git
@@ -154,7 +155,7 @@ cd src-tauri && cargo test
 | 框架 | Tauri 2（系统托盘、无边框面板、通知、自启、 opener） |
 | 后端 | Rust：reqwest（native-tls）、serde、tokio、keyring（Windows 凭据管理器） |
 | 前端 | React 18 + TypeScript + Vite，无重型 UI 依赖 |
-| 持久化 | JSON 文件（settings / cache）+ Windows 凭据管理器（API Key、网页 refresh_token）+ 本地凭证文件（OAuth） |
+| 持久化 | SQLite（Token 历史账本）+ JSON（设置、额度历史与扫描缓存）+ Windows 凭据管理器（API Key、网页 refresh_token）+ 本地凭证文件（OAuth） |
 | 打包 | NSIS（当前用户安装，免管理员） |
 
 ## 工程与质量

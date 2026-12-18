@@ -24,7 +24,8 @@ Built with **Tauri 2 + Rust + React**: installer under 5 MB, ~10–20 MB RAM in 
 - **Floating widget**: choose Orbit or a compact dual rail in Settings. Orbit shows the tightest quota window by default and can be pinned to a specific window. The dual rail shows the 5-hour and 7-day quotas. Balance accounts show the amount. Drag the widget to the left, right, or top edge of the desktop work area to collapse it. Hover to expand, move away to collapse, or click to open the panel. Account selection, opacity and full-screen auto-hide are configurable. The widget is off by default.
 - **Membership & wallet**: shows membership tier (Andante / Moderato / Allegretto / Allegro), Booster wallet balance and monthly usage
 - **Monthly totals**: combined Kimi + Code monthly usage from the web console (paste the web refresh_token once in Settings; the app renews it automatically)
-- **Local token stats**: scans local `wire.jsonl` session logs for per-day token consumption (today/yesterday + 7-day bar chart + today's per-model breakdown + 10-minute output rate + cache hit rate) — no API needed; tracked per account (auto-attributed by CLI credentials, covering every `~/.kimi-code-*` home from `KIMI_CODE_HOME` multi-instance setups); also picks up Claude Code, Codex, OpenCode and ZCode (Zhipu's own CLI) local logs, attributed to registered accounts by exact API-key match; multiple keys of the same account used across tools can be registered as "extra keys" in Settings (up to 5 per account) to aggregate usage — keys are matched in memory only, never persisted or sent anywhere; also auto-discovers Kimi Code homes inside local WSL distros (reads distro names from the registry, scans `\\wsl.localhost\<distro>\home\*\.kimi-code` and `root\.kimi-code`, same credential attribution, no setup needed); GLM accounts get the same treatment (GLM keys from Kimi Code custom provider sections and from ZCode's Coding Plan are matched against registered account keys; a one-time full rescan on upgrade backfills history)
+- **Local token stats**: See usage by account for today and yesterday, the seven-day trend and the model breakdown. Supports Kimi Code, Claude Code, Codex, OpenCode and ZCode, including identifiable subagent and workflow calls. Multiple Kimi Code homes and running WSL distributions are supported. Register up to five extra keys per account in Settings for local attribution.
+- **Usage details**: Open Settings → Data sources & health → Usage details. Filter by account, tool or date and select a session to see individual calls. Recorded usage survives source log cleanup. The first import depends on the logs still available.
 - **Usage trend chart**: a local 24-hour chart for the 7-day and 5-hour windows. The axis uses local time. Hover or use the arrow keys to inspect a sample and its used percentages. The chart breaks the lines and hatches gaps longer than 30 minutes. Today’s usage also shows that day’s change in official weekly quota usage for Kimi and GLM.
 - **Light / dark theme**: follows the system or switch manually
 - **Panel background**: choose a preset gradient, native Windows frosted glass, or a custom image (PNG / JPG / WebP, up to 10 MB). The app uses a solid background when the Windows effect is unavailable.
@@ -130,11 +131,11 @@ The panel shows the last cached result with a non-blocking banner — no errors,
 
 **Is my data uploaded anywhere?**
 
-No. All credentials and settings stay on your machine (API key in Windows Credential Manager; everything else in `%APPDATA%\KimiCodeBar\`). Network requests go only to: `api.kimi.com` (usage), `auth.kimi.com` (authorization), `api.deepseek.com` (DeepSeek balance, only if a DeepSeek account is configured), `open.bigmodel.cn` (GLM quota, only if a GLM account is configured), `api.github.com` (update checks). See [PRIVACY.md](PRIVACY.md) and [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md).
+Local usage records stay on your computer. See the [privacy policy](PRIVACY.md) for credential storage, service requests and diagnostic exports.
 
 ## Build from source
 
-Prerequisites: [Rust](https://rustup.rs/) (1.77+), [Node.js](https://nodejs.org/) (18+; **frontend tests require Node 24.15+** — the locked `jsdom` 31 requires ≥24.15 on the Node 24 line; CI uses Node 24)
+Prerequisites: [Rust](https://rustup.rs/) (stable), [Node.js](https://nodejs.org/) (18+; **frontend tests require Node 24.15+** — the locked `jsdom` 31 requires ≥24.15 on the Node 24 line; CI uses Node 24)
 
 ```bash
 git clone https://github.com/JYH1878/KimiCodeBar-Windows.git
@@ -161,7 +162,7 @@ cd src-tauri && cargo test
 | Framework | Tauri 2 (tray, frameless panel, notifications, autostart, opener, global shortcut) |
 | Backend | Rust: reqwest (native-tls), serde, tokio, keyring (Windows Credential Manager), tracing |
 | Frontend | React 18 + TypeScript + Vite, i18next (zh/en), no heavy UI libraries |
-| Persistence | JSON files (settings / cache / history) + Windows Credential Manager (API key, web refresh token) + DPAPI-encrypted file (OAuth) |
+| Persistence | SQLite (token ledger) + JSON (settings, quota history and scan cache) + Windows Credential Manager (API key, web refresh token) + DPAPI-encrypted file (OAuth) |
 | Packaging | NSIS (per-user install, no admin) + portable zip |
 
 ## Engineering & quality

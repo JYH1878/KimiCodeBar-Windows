@@ -11,26 +11,26 @@ KimiCodeBar 不收集、不上传任何统计或遥测数据。你的所有凭�
 | API Key（Kimi / DeepSeek / GLM 主 Key + 额外 Key） | Windows 凭据管理器（槽位 `api_key/<账号id>` / `api_key_extra/<账号id>`） |
 | OAuth 登录凭证 | `%APPDATA%\KimiCodeBar\` 下 DPAPI 加密文件（仅当前 Windows 用户可解） |
 | 网页 refresh_token / kimi-auth | Windows 凭据管理器 |
-| 设置、用量缓存、本地历史、本地消耗统计（scan-state） | `%APPDATA%\KimiCodeBar\` |
+| 设置、用量缓存、额度历史、扫描缓存和 Token 历史账本 | `%APPDATA%\KimiCodeBar\` |
 | 运行日志 | `%APPDATA%\KimiCodeBar\logs\`（按天滚动，不含任何凭证明文） |
 
-删除账号时，该账号的全部本地数据（凭据槽位、OAuth 文件、缓存、历史）一并清除；卸载应用即删除全部数据。
+删除账号时，应用会清理账号凭据、缓存和可查询的历史明细，并保留用于防止旧记录再次入账的脱敏标识。各编程工具的原始日志由相应工具管理。
 
-## 网络请求只发往这些地方
+## 网络请求
 
 - `api.kimi.com` — Kimi 用量查询
+- `www.kimi.com` — 会员与月度用量查询
 - `auth.kimi.com` — OAuth 授权 / token 续期
 - `api.deepseek.com` — DeepSeek 余额（仅当配置了 DeepSeek 账号）
 - `open.bigmodel.cn` — GLM Coding Plan 额度（仅当配置了 GLM 账号）
 - `api.github.com` / `github.com` — 更新检查（版本号比对）与打开 Releases 下载页
+- `ghfast.top` — GitHub 直连和 API 检查失败时用于查询最新版本
 
-没有中间商、没有统计埋点、没有行为分析。应用内不会主动发起上述之外的任何网络连接。
+## 本地消耗统计
 
-## 本地消耗统计（v1.6.0 起）
-
-- 只扫描本机文件：Kimi Code CLI 的 `~/.kimi-code*` 会话日志，以及 Claude Code / Codex / OpenCode 的本地日志（OpenCode 的 SQLite 数据库只读打开）
-- 归属用的 API Key 只在内存中参与比对，**不落盘、不联网**（额外 Key 同样只用于本地归属，绝不参与任何网络请求）
-- 统计结果（按账号 / 日期的 token 数）存本机 scan-state.json，不上传
+- 应用读取 Kimi Code、Claude Code、Codex、OpenCode 和 ZCode 的会话日志或本地数据库。来源也可包括运行中的 WSL 发行版及用户配置的额外扫描目录。归属匹配在本机内存中完成。
+- `scan-state.json` 保存扫描进度和近期汇总。`scan-state.history.sqlite` 长期保存已入账的用量、时间、模型、账号归属、脱敏的会话标识及去重依据。账本不保存聊天正文、代码、完整文件路径或密钥。
+- 清理源日志或重建扫描缓存后，已入账的明细仍可查询。首次导入前已丢失的调用无法凭历史合计逐笔恢复。
 
 ## 诊断导出
 
@@ -40,4 +40,6 @@ KimiCodeBar 不收集、不上传任何统计或遥测数据。你的所有凭�
 
 ## English Summary
 
-KimiCodeBar collects no telemetry and no usage statistics. All credentials and data stay on this machine (Windows Credential Manager + `%APPDATA%\KimiCodeBar\`). Network requests go only to: `api.kimi.com` (usage), `auth.kimi.com` (authorization), `api.deepseek.com` (DeepSeek balance, only if a DeepSeek account is configured), `open.bigmodel.cn` (GLM quota, only if a GLM account is configured) and `api.github.com` (update checks). Local token statistics scan only local log files; API keys are matched in memory only — never persisted, never sent anywhere. Diagnostics export is manual and sanitized. See the Chinese sections above for details.
+KimiCodeBar stores usage records locally and sends no telemetry. It reads logs and local databases from supported tools, including configured scan directories. The SQLite ledger retains token counts, timestamps, model and account references, pseudonymous session identifiers and deduplication data after source logs are removed. It excludes conversation text, code, full paths and credentials. Removing an account clears its visible history and retains de-identified markers to prevent reimport.
+
+Credentials are stored in Windows Credential Manager or protected locally with DPAPI. The app contacts configured providers for authentication and plan or balance information. Update checks use GitHub with ghfast.top as a fallback. Diagnostic exports are initiated by the user and saved locally.
