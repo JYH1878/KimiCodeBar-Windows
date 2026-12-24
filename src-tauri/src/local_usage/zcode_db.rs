@@ -10,6 +10,10 @@ use std::{
 
 use super::zcode_pairing::{match_projections, Candidate};
 
+pub(super) fn call_id(id: &str) -> String {
+    format!("db-row/{}", history::fingerprint(id))
+}
+
 #[derive(Default, Debug, Serialize, Deserialize)]
 pub(super) struct Cursor {
     high: i64,
@@ -60,6 +64,8 @@ pub(super) struct Changes {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct Booked {
     pub link: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<String>,
     #[serde(flatten)]
     pub entry: Entry,
 }
@@ -409,34 +415,93 @@ pub(super) fn read(path: &Path, cursor: &mut Cursor) -> rusqlite::Result<Batch> 
             anchor = None;
         }
     }
-    let span = if tx.column_exists(None, "model_usage", "span_id")? {
+    let columns = usage_columns(&tx)?;
+    let mut stmt = tx.prepare(&format!(
+        "SELECT {columns} FROM model_usage WHERE rowid>?1
+         UNION ALL SELECT {columns} FROM model_usage
+         WHERE rowid<=?1 AND rowid IN (SELECT value FROM json_each(?2))"
+    ))?;
+    read_batch(&mut stmt, cursor, file, high, anchor)
+}
+
+fn usage_columns(db: &Connection) -> rusqlite::Result<String> {
+    let span = if db.column_exists(None, "model_usage", "span_id")? {
         "span_id"
     } else {
         "NULL"
     };
     // ORDER BY across an OR can force a full table scan even for an empty
     // tail. Split the non-overlapping rowid ranges into two indexed searches.
-    let parent = if tx.column_exists(None, "session", "parent_id")? {
+    let parent = if db.column_exists(None, "session", "parent_id")? {
         "(SELECT s.parent_id FROM session s WHERE s.id=model_usage.session_id)"
     } else {
         "NULL"
     };
-    let workflow = if tx.column_exists(None, "dwf_actor", "session_id")? {
+    let workflow = if db.column_exists(None, "dwf_actor", "session_id")? {
         "(SELECT CASE WHEN min(a.run_id)=max(a.run_id) THEN min(a.run_id) END
           FROM dwf_actor a WHERE a.session_id=model_usage.session_id)"
     } else {
         "NULL"
     };
-    let columns = format!(
+    let started = if db.column_exists(None, "model_usage", "started_at")? {
+        "started_at"
+    } else {
+        "NULL"
+    };
+    Ok(format!(
         "rowid,id,logical_request_id,attempt_index,session_id,turn_id,trace_id,
         provider_id,model_id,completed_at,input_tokens,output_tokens,cache_read_input_tokens,
-        computed_total_tokens,status,{span},{parent},{workflow}"
-    );
-    let mut stmt = tx.prepare(&format!(
-        "SELECT {columns} FROM model_usage WHERE rowid>?1
-         UNION ALL SELECT {columns} FROM model_usage
-         WHERE rowid<=?1 AND rowid IN (SELECT value FROM json_each(?2))"
+        computed_total_tokens,status,{span},{parent},{workflow},{started}"
+    ))
+}
+
+pub(super) fn read_membership(
+    root: &Path,
+    channel: &str,
+    from: i64,
+    through: i64,
+) -> rusqlite::Result<Vec<Record>> {
+    let db = Connection::open_with_flags(
+        root.join("cli/db/db.sqlite"),
+        OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?;
+    db.execute_batch("PRAGMA query_only=ON")?;
+    let columns = usage_columns(&db)?;
+    let mut stmt = db.prepare(&format!(
+        "SELECT {columns} FROM model_usage
+         WHERE provider_id=?1 AND completed_at BETWEEN ?2 AND ?3 ORDER BY id"
     ))?;
+    let mut rows = stmt.query(rusqlite::params![channel, from, through])?;
+    let mut records = Vec::new();
+    while let Some(row) = rows.next()? {
+        records.push(decode(row, row.get(1)?)?.ok_or(rusqlite::Error::InvalidQuery)?);
+    }
+    Ok(records)
+}
+
+pub(super) fn latest_membership_start(root: &Path, channel: &str) -> rusqlite::Result<Option<i64>> {
+    let db = Connection::open_with_flags(
+        root.join("cli/db/db.sqlite"),
+        OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?;
+    if !db.column_exists(None, "model_usage", "started_at")? {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    db.query_row(
+        "SELECT max(started_at) FROM model_usage
+         WHERE provider_id=?1 AND started_at>0 AND started_at<=completed_at",
+        [channel],
+        |row| row.get(0),
+    )
+}
+
+fn read_batch(
+    stmt: &mut rusqlite::Statement<'_>,
+    cursor: &mut Cursor,
+    file: Option<(u64, u32)>,
+    mut high: i64,
+    mut anchor: Option<String>,
+) -> rusqlite::Result<Batch> {
     // The DB has no update timestamp. Recheck the newest 128 rows and a
     // rotating older slice by primary key, without scanning the whole table.
     let mut ids = cursor.pending.clone();
@@ -553,6 +618,9 @@ fn decode(row: &rusqlite::Row<'_>, id: String) -> rusqlite::Result<Option<Record
         event,
         span,
         provider,
+        started_at: row
+            .get::<_, Option<i64>>(18)?
+            .filter(|start| *start > 0 && *start <= ts_ms),
         request: Some(request),
         attempt: Some(attempt),
         link,

@@ -834,6 +834,7 @@ where
         durable: &durable,
         keys: &zcode_keys,
         accounts: &harness.key_accounts,
+        bindings: &harness.zcode_bindings,
         dedup_cutoff: now_ms.saturating_sub(HARNESS_DEDUP_MS),
         tz,
     };
@@ -1279,7 +1280,15 @@ where
     state.first_scan_at = first_scan_at;
     // Persist history first. A failed transaction leaves every input cursor
     // at its previous position. A failed cache save can replay committed IDs.
-    let result = if durable.ready() {
+    let login_unchanged = harness.zcode_guard.as_ref().map_or(true, |guard| {
+        harness
+            .zcode_dir
+            .as_deref()
+            .and_then(super::zcode_attribution::binding_guard)
+            .as_ref()
+            == Some(guard)
+    });
+    let result = if durable.ready() && login_unchanged {
         history::commit(state_path, &mut state, today, tz)
     } else {
         Err(rusqlite::Error::InvalidQuery)
@@ -1462,6 +1471,7 @@ struct ZLedger<'a, Tz> {
     durable: &'a history::Evidence,
     keys: &'a std::collections::BTreeMap<String, String>,
     accounts: &'a [(String, String)],
+    bindings: &'a [(String, String, i64)],
     dedup_cutoff: i64,
     tz: &'a Tz,
 }
@@ -1525,7 +1535,7 @@ where
             .map(|span| history::fingerprint(&(&record.provider, span)));
         let identity = if let Some(id) = &record.database_id {
             // SQLite's primary key stays stable when logical metadata arrives.
-            Some(format!("db-row/{}", history::fingerprint(id)))
+            Some(super::zcode_db::call_id(id))
         } else {
             record
                 .request
@@ -1564,6 +1574,7 @@ where
             ));
         }
         let mut revision = None;
+        let membership = super::zcode_attribution::membership(record.provider.as_deref());
         if let Some(id) = &identity {
             if !state.requests.contains_key(id) {
                 if database {
@@ -1587,6 +1598,7 @@ where
                             || o.entry.span != span
                             || o.entry.attempt != attempt
                             || o.link != record.link
+                            || o.channel.as_deref() != membership
                             || o.entry.history != event.history
                     });
                 if !revised {
@@ -1629,7 +1641,11 @@ where
             tally.counts.lines.duplicates += 1;
             return;
         }
-        let key = record.provider.as_ref().and_then(|p| self.keys.get(p));
+        let key = record
+            .provider
+            .as_ref()
+            .filter(|provider| !provider.starts_with("account:"))
+            .and_then(|p| self.keys.get(p));
         let mut matches = self
             .accounts
             .iter()
@@ -1637,9 +1653,21 @@ where
             .map(|(_, id)| id.as_str());
         let bucket = revision.as_ref().map_or_else(
             || {
-                matches
-                    .next()
-                    .filter(|id| matches.all(|other| other == *id))
+                membership
+                    .and_then(|channel| {
+                        self.bindings
+                            .iter()
+                            .find(|(bound, _, since)| {
+                                bound == channel
+                                    && record.started_at.is_some_and(|start| start > *since)
+                            })
+                            .map(|(_, account, _)| account.as_str())
+                    })
+                    .or_else(|| {
+                        matches
+                            .next()
+                            .filter(|id| matches.all(|other| other == *id))
+                    })
                     .unwrap_or(UNASSIGNED_BUCKET)
                     .to_owned()
             },
@@ -1665,6 +1693,7 @@ where
         if database {
             let booked = super::zcode_db::Booked {
                 link: record.link,
+                channel: membership.map(str::to_owned),
                 entry,
             };
             if let Some(id) = &booked.entry.id {

@@ -24,9 +24,11 @@ import type {
   UpdateInfo,
   UsageHistoryFilter,
   UsageHistoryPage,
+  WidgetLayout,
   WidgetState,
 } from "./types";
 import { mockDataHealth } from "./healthMock";
+import type { ZcodeAttributionStatus, ZcodeBackfillPreview, ZcodeBackfillScope, ZcodeChannel } from "./types";
 
 /** 是否在 Tauri 运行时内（纯浏览器 vite dev 时为 false，走 mock 数据）。
  *  注意：Tauri v2 只在 withGlobalTauri=true 时注入 window.__TAURI__，
@@ -50,11 +52,13 @@ const MOCK_MONTHLY: MonthlyInfo = {
 };
 
 /** 浏览器 mock 的账号列表（两个 Kimi 账号 + 一个 DeepSeek 账号 + 一个 GLM 账号，便于调试翻页与各提供商页） */
+const mockZcodeSample = !isTauri && new URLSearchParams(location.search).get("zcode") === "sample";
 const MOCK_ACCOUNTS: Account[] = [
   { id: "mock-acc-1", name: "账号 1", login_method: "api_key", provider: "kimi" },
   { id: "mock-acc-2", name: "演示号", login_method: "oauth", provider: "kimi" },
   { id: "mock-acc-3", name: "DeepSeek 演示", login_method: "api_key", provider: "deepseek" },
-  { id: "mock-acc-4", name: "GLM 演示", login_method: "api_key", provider: "glm", glm_team: true, glm_org: "org-demo", glm_project: "proj-demo" },
+  { id: "mock-acc-4", name: mockZcodeSample ? "GLM Demo" : "GLM 演示", login_method: "api_key", provider: "glm",
+    ...(!mockZcodeSample && { glm_team: true, glm_org: "org-demo", glm_project: "proj-demo" }) },
 ];
 
 /** 浏览器 mock 的 DeepSeek 余额假数据（标注：仅浏览器 dev 用，真实数据来自接口/缓存） */
@@ -66,7 +70,7 @@ const MOCK_DEEPSEEK_BALANCE = {
   topped_up_balance: 10.34,
 };
 
-/** 浏览器开发用的 mock 面板状态：账号 1 健康（weekly 87% / five_hour 36% / 中级版），
+/** 浏览器开发用的 mock 面板状态：个人 Kimi 展示五小时和月度，
  *  演示号模拟"无效 token"——缓存数据照显 + 错误横幅，托盘不变红 */
 const MOCK_STATE: PanelState = {
   loading: false,
@@ -75,13 +79,6 @@ const MOCK_STATE: PanelState = {
       account: MOCK_ACCOUNTS[0],
       credential: true,
       quota: {
-        weekly: {
-          used: 130,
-          limit: 1000,
-          remaining: 870,
-          reset_time: MOCK_WEEKLY_RESET,
-          percent_remaining: 87,
-        },
         five_hour: {
           used: 64,
           limit: 100,
@@ -101,17 +98,25 @@ const MOCK_STATE: PanelState = {
       low_warning: false,
       // 月度卡也在浏览器 mock 下展示，便于脱离后端调试分段条
       monthly: MOCK_MONTHLY,
+      monthly_live: true,
+      monthly_sampled_at: Math.floor(Date.now() / 1000),
+      estimates: [{
+        kind: "monthly", sampled_at: Math.floor(Date.now() / 1000),
+        reset: Math.floor(Date.parse(MOCK_MONTHLY_RESET) / 1000),
+        remaining_pct: 84.93, span_seconds: 0, sample_count: 1,
+        rate_pph: null, daily_budget_pct: 84.93 / 12, exhaust_at: null, before_reset: false,
+      }],
       monthly_error: null,
     },
     {
       account: MOCK_ACCOUNTS[1],
       credential: true,
       quota: {
-        weekly: {
+        five_hour: {
           used: 950,
           limit: 1000,
           remaining: 50,
-          reset_time: MOCK_WEEKLY_RESET,
+          reset_time: MOCK_FIVE_HOUR_RESET,
           percent_remaining: 5,
         },
       },
@@ -162,6 +167,28 @@ const MOCK_STATE: PanelState = {
 /** 浏览器演示：full 复核 100% 与空条，total 复核总额卡的同一剩余口径。 */
 function mockPanelState(): PanelState {
   const variant = new URLSearchParams(window.location.search).get("mock");
+  if (variant === "no-accounts") return { loading: false, accounts: [] };
+  if (variant?.startsWith("quota-")) {
+    const now = Math.floor(Date.now() / 1000);
+    const risk = variant === "quota-risk";
+    const sparse = variant === "quota-sparse";
+    const reset = now + 3 * 3600;
+    const first = MOCK_STATE.accounts[0];
+    const detail = { used: 80, remaining: 20, limit: 100, percent_remaining: 20, reset_time: new Date(reset * 1000).toISOString() };
+    const sample = {
+      kind: "five_hour" as const, reset, sampled_at: now, remaining_pct: 20,
+      sample_count: sparse ? 2 : 7, span_seconds: sparse ? 300 : 1800,
+      rate_pph: sparse ? null : 10, exhaust_at: sparse ? null : now + (risk ? 18 * 60 : 4 * 3600), before_reset: risk,
+    };
+    return {
+      loading: false,
+      accounts: [{
+        ...first, fetched_at: now, quota: { ...first.quota, five_hour: detail },
+        estimates: [sample, ...(first.estimates ?? [])],
+        recovered_at: variant === "quota-recovered" ? now - 60 : undefined,
+      }, ...MOCK_STATE.accounts.slice(1).map((account) => ({ ...account, fetched_at: now }))],
+    };
+  }
   if (variant?.startsWith("ds-")) {
     const balance: DeepSeekBalance = {
       ...MOCK_DEEPSEEK_BALANCE,
@@ -197,9 +224,8 @@ function mockPanelState(): PanelState {
   if (variant !== "full" && variant !== "total") return MOCK_STATE;
   const first = MOCK_STATE.accounts[0];
   const quota = first.quota;
-  if (quota?.five_hour == null || quota.weekly == null) return MOCK_STATE;
+  if (quota?.five_hour == null) return MOCK_STATE;
   const fiveHour = quota.five_hour;
-  const weekly = quota.weekly;
   const withTotal = variant === "total"
     ? { ...quota, total: { used: 1000, limit: 2000, remaining: 1000, percent_remaining: 50 } }
     : quota;
@@ -212,7 +238,6 @@ function mockPanelState(): PanelState {
           ? {
               ...quota,
               five_hour: { ...fiveHour, used: 0, remaining: fiveHour.limit, percent_remaining: 100 },
-              weekly: { ...weekly, used: 0, remaining: weekly.limit, percent_remaining: 100 },
             }
           : withTotal,
       },
@@ -223,7 +248,14 @@ function mockPanelState(): PanelState {
 
 /** 获取面板状态（含缓存配额，断网也可立即渲染） */
 export async function getPanelState(): Promise<PanelState> {
-  if (!isTauri) return mockPanelState();
+  if (!isTauri) {
+    const panel = mockPanelState();
+    const byId = new Map(panel.accounts.map((row) => [row.account.id, row]));
+    return { ...panel, accounts: mockDb.accounts.flatMap((account) => {
+      const row = byId.get(account.id);
+      return row ? [{ ...row, account }] : [];
+    }) };
+  }
   return invoke<PanelState>("get_panel_state");
 }
 
@@ -240,7 +272,7 @@ export async function refreshNow(): Promise<PanelState> {
   if (!isTauri) {
     // 模拟网络延迟，便于调试加载态
     await new Promise((resolve) => setTimeout(resolve, 500));
-    return mockPanelState();
+    return getPanelState();
   }
   return invoke<PanelState>("refresh_now");
 }
@@ -401,9 +433,22 @@ function mockLocalUsage(accountId: string): LocalUsageStats {
 }
 
 /** 获取本地 token 消耗统计（按账号归属：后端扫描 wire.jsonl 按 CLI 凭证归到各账号） */
+export async function getRecentUsage(): Promise<import("./types").RecentUsageSnapshot> {
+  if (isTauri) return invoke("get_recent_usage");
+  return { measured: true, rows: [
+    { source: "kimi", account: "mock-acc-1", model: "kimi-for-coding", today: 65000, yesterday: 22000, week: 241000 },
+    { source: "zcode", account: "unassigned", model: "glm-5", today: 7000, yesterday: 0, week: 80000 },
+  ] };
+}
+
 export async function getLocalUsage(accountId: string): Promise<LocalUsageStats> {
   if (!isTauri) return mockLocalUsage(accountId);
   return invoke<LocalUsageStats>("get_local_usage", { accountId });
+}
+
+export async function getLocalUsagePreview(accountIds: string[]): Promise<Record<string, LocalUsageStats>> {
+  if (!isTauri || accountIds.length === 0) return {};
+  return invoke<Record<string, LocalUsageStats>>("get_local_usage_preview", { accountIds });
 }
 
 // ============ 数据来源与健康状态 ============
@@ -414,8 +459,47 @@ export async function getLocalUsage(accountId: string): Promise<LocalUsageStats>
  * 浏览器 mock 按 ?mock=health-partial / health-never / health-stale 切换场景
  */
 export async function getDataHealth(): Promise<DataHealth> {
-  if (!isTauri) return mockDataHealth();
+  if (!isTauri) return { ...mockDataHealth(), zcode: mockZcodeAttribution() };
   return invoke<DataHealth>("get_data_health");
+}
+
+function mockZcodeAttribution(): ZcodeAttributionStatus {
+  return {
+    available: mockZcodeSample, bindings: [], undo: null,
+    assigned_calls: mockZcodeSample ? 240 : 0, assigned_tokens: mockZcodeSample ? 1240000 : 0,
+    unassigned_calls: mockZcodeSample ? 382 : 0, unassigned_tokens: mockZcodeSample ? 9578410 : 0,
+  };
+}
+
+export async function acknowledgeZcodeNotices(): Promise<void> {
+  if (isTauri) return invoke("acknowledge_zcode_notices");
+}
+
+export async function getZcodeStatus(): Promise<import("./types").ZcodeAttributionStatus> {
+  if (isTauri) return invoke("get_zcode_status");
+  return (await getDataHealth()).zcode ?? {
+    available: false, bindings: [], assigned_calls: 0, assigned_tokens: 0,
+    unassigned_calls: 0, unassigned_tokens: 0, undo: null,
+  };
+}
+
+export async function setZcodeBinding(channel: ZcodeChannel, account: string | null, createOnly = false): Promise<void> {
+  return invoke("set_zcode_binding", { channel, account, createOnly });
+}
+
+export async function previewZcodeBackfill(scope: ZcodeBackfillScope): Promise<ZcodeBackfillPreview> {
+  if (mockZcodeSample) {
+    return { token: "sample", calls: 320, tokens: 1044000, workflow_calls: 275, unmatched_calls: 4 };
+  }
+  return invoke("preview_zcode_backfill", { scope });
+}
+
+export async function applyZcodeBackfill(scope: ZcodeBackfillScope, token: string): Promise<number> {
+  return invoke("apply_zcode_backfill", { scope, token });
+}
+
+export async function undoZcodeBackfill(token: string): Promise<number> {
+  return invoke("undo_zcode_backfill", { token });
 }
 
 /**
@@ -505,7 +589,7 @@ function mockWidgetPercent(key: string, fallback: number | null): number | null 
 
 function mockWidgetMetric() {
   const value = new URLSearchParams(location.search).get("center");
-  return value === "5h" ? "five_hour" : value === "7d" ? "weekly" : null;
+  return value === "5h" ? "five_hour" : value === "7d" ? "weekly" : value === "mo" ? "monthly" : null;
 }
 
 function mockWidgetState(): WidgetState {
@@ -532,9 +616,12 @@ function mockWidgetState(): WidgetState {
   const params = new URLSearchParams(location.search);
   const presets = new Map([["warning", 32], ["critical", 8], ["zero", 0], ["full", 100]]);
   const fiveHour = mockWidgetPercent("q5", presets.get(variant) ?? 56);
-  const weekly = mockWidgetPercent("q7", variant === "full" ? 100 : 78);
+  const useWeekly = params.has("q7") || params.get("plan") === "glm";
+  const weekly = useWeekly ? mockWidgetPercent("q7", variant === "full" ? 100 : 78) : null;
+  const monthly = useWeekly ? null : mockWidgetPercent("qm", variant === "full" ? 100 : 78);
   const fixed = mockWidgetMetric();
-  const windows = [{ metric: "five_hour", pct: fiveHour }, { metric: "weekly", pct: weekly }] as const;
+  const windows = [{ metric: "five_hour", pct: fiveHour }, { metric: "weekly", pct: weekly },
+    { metric: "monthly", pct: monthly }] as const;
   const center = windows.find((window) => window.metric === fixed && window.pct !== null)
     ?? windows.filter((window) => window.pct !== null).sort((a, b) => (a.pct ?? 0) - (b.pct ?? 0))[0];
   const hasResets = variant === "resets" || params.get("resets") === "1";
@@ -547,6 +634,8 @@ function mockWidgetState(): WidgetState {
     warn_threshold_pct: mockWidgetPercent("threshold", 20) || 20,
     five_hour_pct: fiveHour,
     weekly_pct: weekly,
+    monthly_pct: monthly,
+    monthly_reset_at: hasResets && monthly !== null ? Date.parse(MOCK_MONTHLY_RESET) / 1000 : null,
     center_metric: center?.metric ?? null,
     center_pct: center?.pct ?? null,
     five_hour_reset_at: variant === "expiring-reset" && fiveHour !== null ? Math.floor(Date.now() / 1000) + 3
@@ -560,77 +649,39 @@ export async function getWidgetState(): Promise<WidgetState> {
   return invoke<WidgetState>("get_widget_state");
 }
 
-/** 球前端首屏布局：当前贴边状态（null = 自由悬浮），决定渲染球还是细条 */
-export async function getWidgetLayout(): Promise<string | null> {
+/** Native startup and event snapshots share a revision. Subscribe before reading. */
+export async function getWidgetLayout(): Promise<WidgetLayout> {
   if (import.meta.env.DEV && !isTauri) {
     const variant = mockWidgetVariant();
-    const edge = new URLSearchParams(location.search).get("edge");
-    if (edge === "left" || edge === "right" || edge === "top") return edge;
-    if (variant === "top") return "top";
-    return variant === "dock" || variant === "balancedock" ? "left" : null;
+    const params = new URLSearchParams(location.search);
+    const param = params.get("edge");
+    const edge = param === "left" || param === "right" || param === "top" ? param
+      : variant === "top" ? "top" : variant === "dock" || variant === "balancedock" ? "left" : null;
+    return {
+      revision: 1,
+      mode: variant === "bar" || params.get("mode") === "bar" ? "bar" : "ball",
+      edge,
+      phase: params.get("shape") === "rail" ? "details" : edge ? "strip" : "compact",
+      strip: edge ? [0, 0] : null,
+    };
   }
-  return invoke<string | null>("get_widget_layout");
+  return invoke<WidgetLayout>("get_widget_layout");
 }
 
-export function widgetStartDrag(): Promise<void> {
-  return invoke("widget_start_drag");
-}
-
-/** Native fallback for DPI transitions that interrupt WebView move notifications. */
-export function onWidgetDragReleased(cb: () => void): () => void {
+export async function onWidgetLayout(cb: (layout: WidgetLayout) => void): Promise<() => void> {
   if (!isTauri) return () => {};
-  let unlisten: (() => void) | null = null;
-  let cancelled = false;
-  listen("widget-drag-released", cb).then((fn) => {
-    if (cancelled) fn();
-    else unlisten = fn;
-  });
-  return () => {
-    cancelled = true;
-    unlisten?.();
-  };
+  return listen<WidgetLayout>("widget-layout", (event) => cb(event.payload));
 }
 
-export function onWidgetCursorActivity(cb: (interactive: boolean) => void): () => void {
-  if (!isTauri) return () => {};
-  let unlisten: (() => void) | null = null;
-  let cancelled = false;
-  listen<boolean>("widget-cursor-activity", (event) => cb(event.payload)).then((fn) => {
-    if (cancelled) fn();
-    else unlisten = fn;
-  });
-  return () => {
-    cancelled = true;
-    unlisten?.();
-  };
+export function widgetStartDrag(): Promise<WidgetLayout> {
+  return invoke<WidgetLayout>("widget_start_drag");
 }
 
-/** 鼠标仍按住时返回 null，由前端在下一次静止判定时复查。 */
-export function widgetDragEnded(): Promise<{ edge: string | null; expanded: boolean } | null> {
-  return invoke("widget_drag_ended");
+export async function widgetMenu(): Promise<void> {
+  if (isTauri) await invoke("widget_menu");
 }
 
-export function onWidgetDragPlacement(cb: (placement: { edge: string | null; expanded: boolean }) => void): () => void {
-  if (!isTauri) return () => {};
-  let unlisten: (() => void) | null = null;
-  let cancelled = false;
-  listen<{ edge: string | null; expanded: boolean }>("widget-drag-placement", (event) => cb(event.payload)).then((fn) => {
-    if (cancelled) fn();
-    else unlisten = fn;
-  });
-  return () => {
-    cancelled = true;
-    unlisten?.();
-  };
-}
-
-/** 返回实际展开态。原生端在变更窗口前复查光标和鼠标主键。 */
-export async function widgetSetExpanded(expanded: boolean): Promise<boolean> {
-  if (!isTauri) return expanded;
-  return invoke<boolean>("widget_set_expanded", { expanded });
-}
-
-/** 点击球体打开主面板（复用托盘左键显示路径）；浏览器 mock 仅打印 */
+/** 双击组件打开用量面板，复用托盘面板的定位。 */
 export function openMainPanel(): void {
   if (!isTauri) {
     console.info("[mock] open_main_panel");
@@ -670,6 +721,8 @@ const mockDb = {
     extra_scan_dirs: [],
     // 悬浮球（浏览器 mock 默认关；widget.html 页面 mock 不走这里）
     widget_enabled: false,
+    widget_auto_dock: true,
+    widget_always_on_top: true,
     widget_mode: import.meta.env.DEV && !isTauri && (mockWidgetVariant() === "bar" || new URLSearchParams(window.location.search).get("mode") === "bar") ? "bar" : "ball",
     widget_auto_hide: true,
     widget_opacity: import.meta.env.DEV && !isTauri ? mockWidgetOpacity() : 1,
@@ -736,7 +789,21 @@ function mockCredentialStatus(accountId: string): CredentialStatus {
 
 /** 获取应用设置 */
 export async function getSettings(): Promise<AppSettings> {
-  if (!isTauri) return { ...mockDb.settings };
+  if (!isTauri) {
+    const params = new URLSearchParams(window.location.search);
+    const theme = params.get("theme");
+    const lang = params.get("lang");
+    const preferences = params.get("mock") === "quota-quiet"
+      ? { analysis: true, defaults: {}, accounts: {}, quiet: { start: 1320, end: 420 } }
+      : mockDb.settings.quota_assistant;
+    return {
+      ...mockDb.settings,
+      language: lang ?? mockDb.settings.language,
+      theme: theme === "dark" || theme === "light" ? theme : mockDb.settings.theme,
+      quota_assistant: preferences,
+      minimal_mode: params.has("minimal") || mockDb.settings.minimal_mode,
+    };
+  }
   return invoke<AppSettings>("get_settings");
 }
 
@@ -879,6 +946,13 @@ export async function renameAccount(accountId: string, name: string): Promise<vo
 }
 
 /** 账号上移/下移（direction 取 -1 / +1；越界为无操作） */
+export async function reorderAccounts(original: string[], order: string[]): Promise<void> {
+  if (isTauri) return invoke("reorder_accounts", { original, order });
+  const entries = mockDb.accounts.slice();
+  if (!entries.every((account, index) => account.id === original[index])) throw new Error("account_order_changed");
+  mockDb.accounts.splice(0, entries.length, ...order.map((id) => entries.find((account) => account.id === id)!));
+}
+
 export async function moveAccount(accountId: string, direction: number): Promise<void> {
   if (!isTauri) {
     const i = mockDb.accounts.findIndex((a) => a.id === accountId);

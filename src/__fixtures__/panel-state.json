@@ -39,13 +39,6 @@
       },
       "credential": false,
       "quota": {
-        "weekly": {
-          "used": 2100000.0,
-          "limit": 3000000.0,
-          "remaining": 900000.0,
-          "reset_time": "2026-08-02T16:00:00Z",
-          "percent_remaining": 30.0
-        },
         "five_hour": {
           "used": 450000.0,
           "limit": 900000.0,
@@ -134,18 +127,10 @@
         "provider": "kimi"
       },
       "credential": false,
-      "quota": {
-        "weekly": {
-          "used": 2950000.0,
-          "limit": 3000000.0,
-          "remaining": 50000.0,
-          "reset_time": "2026-08-02T16:00:00Z",
-          "percent_remaining": 1.67
-        }
-      },
+      "quota": null,
       "fetched_at": 1785124410,
       "error": null,
-      "low_warning": true,
+      "low_warning": false,
       "monthly": {
         "total_pct": 91.5,
         "kimi_pct": 80.0,

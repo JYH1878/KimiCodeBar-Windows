@@ -14,8 +14,10 @@ use serde::Deserialize;
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UsageResponse {
-    /// 7 天（周）用量窗口
+    /// 历史个人周字段。即使保留有效上限和重置时间，也不能证明套餐仍有周限额。
     pub usage: Option<UsageDetailWire>,
+    /// 允许未知、无效的单项独立缺失，不影响其它窗口的解析。
+    pub usages: Option<serde_json::Value>,
     /// 细分时间窗口列表；其中 `window.duration == 300`（分钟）的是 5 小时窗口
     pub limits: Option<Vec<LimitsEntry>>,
     /// 总额度（无 resetTime）
@@ -68,6 +70,8 @@ pub struct TotalQuotaWire {
 #[derive(Debug, Clone, Deserialize)]
 pub struct UserWire {
     pub membership: Option<MembershipWire>,
+    #[serde(rename = "businessId", alias = "business_id")]
+    pub business_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

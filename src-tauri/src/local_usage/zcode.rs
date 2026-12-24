@@ -131,6 +131,7 @@ pub(super) struct Record {
     pub database_id: Option<String>,
     pub event: UsageEvent,
     pub provider: Option<String>,
+    pub started_at: Option<i64>,
     pub request: Option<String>,
     pub attempt: Option<u64>,
     pub link: Option<String>,
@@ -161,6 +162,7 @@ pub(super) fn parse_line_classified(line: &str) -> Parsed<Record> {
         value["attempt"] = context["attempt"].clone();
         value["requestId"] = context["requestId"].clone();
         value["completedAt"] = value["timestamp"].take();
+        value["startedAt"] = context["startedAt"].clone();
     }
     let Some(usage) = value
         .get("response")
@@ -231,6 +233,11 @@ pub(super) fn parse_line_classified(line: &str) -> Parsed<Record> {
         sdk,
         database_id: None,
         provider: value["model"]["providerId"].as_str().map(str::to_owned),
+        started_at: value["startedAt"]
+            .as_str()
+            .and_then(|ts| chrono::DateTime::parse_from_rfc3339(ts).ok())
+            .map(|dt| dt.timestamp_millis())
+            .filter(|start| *start > 0 && *start <= ts_ms),
         request: value["requestId"]
             .as_str()
             .filter(|id| !id.is_empty())

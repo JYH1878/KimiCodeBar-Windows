@@ -11,7 +11,9 @@
 mod contract_fixtures;
 #[cfg(all(test, feature = "native-probe"))]
 mod native_probe_tests;
-mod refresh;
+pub(crate) mod quota_view;
+pub(crate) mod refresh;
+pub(crate) mod zcode;
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -23,7 +25,9 @@ use kimicodebar::history;
 use kimicodebar::kimi::oauth;
 use kimicodebar::kimi::web::{self, MonthlyInfo, WebError};
 use kimicodebar::provider::{ErrorCategory, Provider};
-use kimicodebar::quota::{deepseek_needs_low_warning, needs_low_warning, KimiQuota};
+use kimicodebar::quota::{
+    deepseek_needs_low_warning, monthly_needs_low_warning, needs_low_warning, KimiQuota,
+};
 use kimicodebar::storage::{self, Account};
 use kimicodebar::update;
 use serde::{Deserialize, Serialize};
@@ -53,6 +57,8 @@ pub fn total_silence() -> bool {
 /// 由 list_accounts / add_account 等账号命令管理）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
+    #[serde(default)]
+    pub quota_assistant: kimicodebar::quota_assistant::notifications::Preferences,
     /// 自动刷新间隔（分钟，1–60，默认 5）
     pub refresh_interval_min: u32,
     /// 刷新模式：true=自适应（活跃时 1 分钟，静默按固定间隔），默认 true
@@ -65,7 +71,7 @@ pub struct AppSettings {
     pub deepseek_warn_threshold: f64,
     /// 开机自启（保存时同步注册表）
     pub autostart: bool,
-    /// 极简模式：开后面板只显示 7 天 / 5 小时额度条（窗口压矮），默认关
+    /// 极简模式只保留适用的套餐窗口或账号余额，默认关。
     pub minimal_mode: bool,
     /// 全局热键（如 "Ctrl+Shift+K"），None/空串表示禁用；保存时重新注册
     pub hotkey: Option<String>,
@@ -91,14 +97,18 @@ pub struct AppSettings {
     pub widget_enabled: bool,
     #[serde(default)]
     pub widget_mode: storage::WidgetMode,
+    #[serde(default = "storage::default_widget_on")]
+    pub widget_auto_dock: bool,
+    #[serde(default = "storage::default_widget_on")]
+    pub widget_always_on_top: bool,
     /// 悬浮球「全屏应用时自动隐藏」，默认开；判定口径见 fullscreen::widget_hide_decision
     /// （裸 QUNS=2 不藏）。关时球常驻，被守卫藏着的球在下一周期恢复
-    #[serde(default = "default_widget_auto_hide")]
+    #[serde(default = "storage::default_widget_on")]
     pub widget_auto_hide: bool,
     /// 悬浮球整体不透明度（0.3–1.0，保存时钳制；默认 1.0）
     #[serde(default = "default_widget_opacity")]
     pub widget_opacity: f64,
-    /// 悬浮球中心数字口径：None/"auto" = 自动最紧张、"five_hour"、"weekly"
+    /// 悬浮球中心数字可自动选择，也可指定 "five_hour"、"weekly" 或 "monthly"。
     #[serde(default)]
     pub widget_center_metric: Option<String>,
     /// 悬浮球显示的账号 id；None = 自动选最紧张账号
@@ -111,7 +121,7 @@ pub struct AppSettings {
     /// 悬浮球窗口位置 y（逻辑像素）。落盘规则同 widget_x
     #[serde(default)]
     pub widget_y: Option<f64>,
-    /// 悬浮球贴边状态：None = 自由悬浮、"left"/"right" = 贴边细条。落盘规则同 widget_x
+    /// 悬浮球贴边状态：None = 自由悬浮、"left"/"right"/"top" = 贴边细条。落盘规则同 widget_x
     #[serde(default)]
     pub widget_dock_edge: Option<String>,
 }
@@ -121,17 +131,13 @@ fn default_widget_opacity() -> f64 {
     1.0
 }
 
-/// widget_auto_hide 收参缺省值：开（与 storage 侧 default 一致，旧前端不传该字段按开）
-fn default_widget_auto_hide() -> bool {
-    true
-}
-
 impl From<storage::Settings> for AppSettings {
     fn from(s: storage::Settings) -> Self {
         Self {
             refresh_interval_min: s.refresh_interval_min,
             adaptive_refresh: s.adaptive_refresh,
             low_warn_enabled: s.low_warn_enabled,
+            quota_assistant: s.quota_assistant,
             warn_threshold_pct: s.warn_threshold_pct,
             deepseek_warn_threshold: s.deepseek_warn_threshold,
             autostart: s.autostart,
@@ -144,6 +150,8 @@ impl From<storage::Settings> for AppSettings {
             extra_scan_dirs: s.extra_scan_dirs,
             widget_enabled: s.widget_enabled,
             widget_mode: s.widget_mode,
+            widget_auto_dock: s.widget_auto_dock,
+            widget_always_on_top: s.widget_always_on_top,
             widget_auto_hide: s.widget_auto_hide,
             widget_opacity: s.widget_opacity,
             widget_center_metric: s.widget_center_metric,
@@ -164,6 +172,7 @@ impl From<AppSettings> for storage::Settings {
             refresh_interval_min: s.refresh_interval_min,
             adaptive_refresh: s.adaptive_refresh,
             low_warn_enabled: s.low_warn_enabled,
+            quota_assistant: s.quota_assistant,
             warn_threshold_pct: s.warn_threshold_pct,
             deepseek_warn_threshold: s.deepseek_warn_threshold,
             autostart: s.autostart,
@@ -177,6 +186,8 @@ impl From<AppSettings> for storage::Settings {
             widget_enabled: s.widget_enabled,
             widget_mode: s.widget_mode,
             widget_monitor: None,
+            widget_auto_dock: s.widget_auto_dock,
+            widget_always_on_top: s.widget_always_on_top,
             widget_auto_hide: s.widget_auto_hide,
             widget_opacity: s.widget_opacity,
             widget_center_metric: s.widget_center_metric,
@@ -286,6 +297,20 @@ pub struct UpdateInfo {
 /// （Default 供 widget.rs 单测构造占位快照）
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct AccountPanel {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) glm_window_trust: Option<(bool, bool)>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub estimates: Vec<kimicodebar::quota_assistant::Estimate>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recovered_at: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) monthly_sampled_at: Option<i64>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) monthly_live: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) monthly_from_quota: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) monthly_conflict: bool,
     /// 账号元数据（id / name / login_method）
     pub account: Account,
     /// 该账号是否已配置任一凭证（API Key 或 OAuth）
@@ -342,6 +367,9 @@ struct Inner {
 /// 单账号的运行时快照（启动时由 cache-<id>.json 预热）
 #[derive(Default, Clone)]
 struct AccountRuntime {
+    glm_window_trust: (bool, bool),
+    quota_windows: kimicodebar::quota_assistant::Ledger,
+    recovered_at: Option<i64>,
     /// 最近一次错误信息（配额刷新失败；成功为 None）
     error: Option<String>,
     quota_fetch: QuotaFetchStatus,
@@ -356,6 +384,7 @@ struct AccountRuntime {
     /// 月度上次成功时间（epoch 秒）；随缓存落盘、启动预热恢复。健康页据此判断
     /// 月度数据的新鲜 / 陈旧（v1.12.0 的缓存顶层 fetched_at 是配额的时间，不能代用）
     monthly_fetched_at: Option<i64>,
+    monthly_live: bool,
     /// 月度数据获取失败原因（如网页登录态过期）；成功为 None
     monthly_error: Option<String>,
     /// 月度失败的类别（健康页展示用；与 monthly_error 同时迁移，成功 / 主动清除为 None）
@@ -396,10 +425,17 @@ impl AppState {
         let settings = storage::load_settings().unwrap_or_default();
         let mut accounts = HashMap::new();
         for account in &settings.accounts {
+            // Retain historical timestamps for data health. Only applicable windows
+            // reach the panel, including before the first refresh.
             let cache = storage::load_cache(&account.id);
             // 过期标记跨重启恢复：类别同样是「鉴权失效」
             let expired = cache.as_ref().is_some_and(|c| c.monthly_expired);
             let runtime = AccountRuntime {
+                quota_windows: kimicodebar::quota_assistant::Ledger::load(&account.id),
+                recovered_at: kimicodebar::quota_assistant::notifications::NoticeState::load(
+                    &account.id,
+                )
+                .recovered_at,
                 last_quota: cache.as_ref().map(|c| (c.quota.clone(), c.fetched_at)),
                 // 月度数据随配额缓存一并预热；过期标记同步恢复并派生提示文案
                 // （refresh_token 失效后旧数据 + "请到设置页更新"跨重启保留）
@@ -453,6 +489,27 @@ impl AppState {
     }
 
     /// 删除账号后收敛内存态：移除该账号的运行时快照（无残留）
+    pub(crate) fn update_recovery<T>(
+        &self,
+        id: &str,
+        action: impl FnOnce() -> (T, Option<i64>),
+    ) -> Option<(T, bool)> {
+        let mut inner = self.inner.lock().unwrap();
+        let runtime = inner.accounts.get_mut(id)?;
+        if !storage::load_settings()
+            .ok()?
+            .accounts
+            .iter()
+            .any(|account| account.id == id)
+        {
+            return None;
+        }
+        let (result, at) = action();
+        let changed = runtime.recovered_at != at;
+        runtime.recovered_at = at;
+        Some((result, changed))
+    }
+
     pub fn remove_account_runtime(&self, account_id: &str) {
         self.inner.lock().unwrap().accounts.remove(account_id);
     }
@@ -468,6 +525,7 @@ impl AppState {
             let runtime = inner.accounts.entry(account_id.to_string()).or_default();
             runtime.monthly = None;
             runtime.monthly_fetched_at = None;
+            runtime.monthly_live = false;
             runtime.monthly_error = None;
             runtime.monthly_error_category = None;
             runtime.monthly_expired = false;
@@ -677,6 +735,10 @@ pub fn get_panel_state(state: State<'_, AppState>) -> PanelState {
 pub async fn get_data_health(app: AppHandle) -> DataHealth {
     let mut health = app.state::<AppState>().data_health();
     health.history_bytes = kimicodebar::local_usage::history::size();
+    health.zcode = tokio::task::spawn_blocking(kimicodebar::local_usage::zcode_attribution::status)
+        .await
+        .ok()
+        .and_then(Result::ok);
     health
 }
 
@@ -704,6 +766,16 @@ pub fn get_usage_history(account_id: String) -> Vec<history::HistoryPoint> {
     history::HistoryStore::load(&account_id).into_points()
 }
 
+/// 首次扫描期间只读已提交的账本，不排队等待扫描锁。
+#[tauri::command]
+pub async fn get_local_usage_preview(
+    account_ids: Vec<String>,
+) -> HashMap<String, kimicodebar::local_usage::LocalUsageStats> {
+    tokio::task::spawn_blocking(move || kimicodebar::local_usage::history::preview(account_ids))
+        .await
+        .unwrap_or_default()
+}
+
 /// 本地 token 消耗统计（按账号归属：扫描 wire.jsonl 按 CLI 凭证快照归到各账号，不依赖 API）：
 /// 取该账号的桶；无桶（从未归属到消耗）给默认空统计，last_scan_at 照填。
 /// 增量扫描 + 180s 节流在 local_usage::scan 内部生效
@@ -713,6 +785,14 @@ pub async fn get_local_usage(account_id: String) -> kimicodebar::local_usage::Lo
     tokio::task::spawn_blocking(move || kimicodebar::local_usage::scan().for_account(&account_id))
         .await
         .unwrap_or_default()
+}
+
+#[tauri::command]
+pub async fn get_recent_usage(
+) -> Result<kimicodebar::local_usage::history::RecentUsageSnapshot, String> {
+    tokio::task::spawn_blocking(kimicodebar::local_usage::history::recent)
+        .await
+        .map_err(|_| "local_history_unavailable".to_owned())?
 }
 
 #[tauri::command]
@@ -953,6 +1033,11 @@ pub fn save_settings(app: AppHandle, settings: AppSettings) -> Result<(), String
     let mut settings: storage::Settings = merge_settings_with_disk(settings);
     // 额外扫描目录校验/归一（相对路径拒绝、去重、上限）：失败中文错误直接抛给设置页
     settings.extra_scan_dirs = sanitize_extra_scan_dirs(&settings.extra_scan_dirs)?;
+    let preferences = &mut settings.quota_assistant;
+    preferences.accounts.retain(|id, policy| {
+        settings.accounts.iter().any(|account| account.id == *id) && *policy != Default::default()
+    });
+    preferences.quiet = preferences.quiet.filter(|hours| hours.valid());
     // 钳制非法值（与 load_settings 的加载钳制语义一致）
     settings.refresh_interval_min = settings.refresh_interval_min.clamp(
         storage::MIN_REFRESH_INTERVAL_MIN,
@@ -988,7 +1073,7 @@ pub fn save_settings(app: AppHandle, settings: AppSettings) -> Result<(), String
     // settings-changed 广播给球前端即时应用，这里只管窗口存在性。
     // 必须转阻塞线程：Tauri 同步命令跑主线程，内联建窗会在 IPC 派发内嵌套死锁
     // （2026-10-29 实测 build 永不返回、保存也挂死）；建/销毁统一走该入口
-    crate::widget::spawn_reconcile(&app);
+    crate::widget::resume_after_settings(&app);
     // 悬浮球的展示账号/中心口径是后端算进 WidgetState 的（前端拿不到设置原值），
     // 保存后立刻补发一份——否则改了「显示账号/中心数字」要等下一次配额刷新才见效
     crate::widget::emit_widget_state(&app, &app.state::<AppState>().snapshot());
@@ -1088,6 +1173,21 @@ pub fn rename_account(app: AppHandle, account_id: String, name: String) -> Resul
     Ok(())
 }
 
+#[tauri::command]
+pub fn reorder_accounts(
+    app: AppHandle,
+    original: Vec<String>,
+    order: Vec<String>,
+) -> Result<(), String> {
+    let mut settings = storage::load_settings()?;
+    if settings.reorder_accounts(&original, &order)? {
+        storage::save_settings(&settings)?;
+        emit_snapshot(&app);
+        let _ = app.emit("settings-changed", AppSettings::from(settings));
+    }
+    Ok(())
+}
+
 /// 账号上移/下移（direction 取符号；越界为无操作）
 #[tauri::command]
 pub fn move_account(app: AppHandle, account_id: String, direction: i32) -> Result<(), String> {
@@ -1104,6 +1204,7 @@ pub fn move_account(app: AppHandle, account_id: String, direction: i32) -> Resul
 #[tauri::command]
 pub fn delete_account(app: AppHandle, account_id: String) -> Result<(), String> {
     let mut settings = storage::load_settings().unwrap_or_default();
+    settings.quota_assistant.accounts.remove(&account_id);
     let Some(removed) = settings.remove_account(&account_id) else {
         return Err("账号不存在".to_string());
     };
@@ -1124,10 +1225,10 @@ pub fn delete_account(app: AppHandle, account_id: String) -> Result<(), String> 
     }
 
     let history_result = kimicodebar::local_usage::erase_account_history(&account_id);
+    app.state::<AppState>().remove_account_runtime(&account_id);
     kimicodebar::accounts::purge_account_data(&account_id);
     // 进程内的网页 access_token 缓存同样按账号收敛，不留残留
     WEB_ACCESS_CACHE.lock().unwrap().remove(&account_id);
-    app.state::<AppState>().remove_account_runtime(&account_id);
     emit_snapshot(&app);
     history_result
 }
@@ -1779,6 +1880,8 @@ fn assemble_panel_state_with(
     settings: &storage::Settings,
     has_credential: &dyn Fn(&str) -> bool,
 ) -> PanelState {
+    let now = now_unix();
+    let freshness = i64::from(settings.refresh_interval_min) * 60 + 60;
     let threshold = settings.warn_threshold_pct;
     let deepseek_threshold = settings.deepseek_warn_threshold;
     let accounts = settings
@@ -1786,7 +1889,7 @@ fn assemble_panel_state_with(
         .iter()
         .map(|account| {
             let runtime = inner.accounts.get(&account.id);
-            let (quota, fetched_at) = match runtime.and_then(|rt| rt.last_quota.as_ref()) {
+            let (mut quota, fetched_at) = match runtime.and_then(|rt| rt.last_quota.as_ref()) {
                 // 空占位不算配额（DeepSeek 账号缓存预热的产物），否则"更新时间"
                 // 会锁死在预热值而不跟随余额刷新；占位组装后也不外露
                 Some((quota, fetched_at)) if !quota_is_placeholder(quota) => {
@@ -1799,8 +1902,37 @@ fn assemble_panel_state_with(
                 ),
             };
             let error = runtime.and_then(|rt| rt.error.clone());
-            let monthly = runtime.and_then(|rt| rt.monthly.clone());
-            let monthly_error = runtime.and_then(|rt| rt.monthly_error.clone());
+            // Error snapshots already pause assistant decisions and can keep the legacy IPC shape.
+            let glm_window_trust = (account.is_glm() && error.is_none())
+                .then(|| runtime.map(|rt| rt.glm_window_trust).unwrap_or_default());
+            let kimi = !account.is_glm() && !account.is_deepseek();
+            if let Some(q) = &mut quota {
+                if kimi {
+                    q.apply_kimi_plan();
+                }
+                // Expose exactly one monthly value at AccountPanel.monthly.
+                q.usage_monthly = None;
+            }
+            quota = quota.filter(|q| {
+                !quota_is_placeholder(q)
+                    || q.business
+                    || q.membership_level.is_some()
+                    || q.booster.is_some()
+            });
+            let month = runtime
+                .filter(|_| kimi)
+                .map(|rt| quota_view::MonthlyView::select(rt, now, freshness))
+                .unwrap_or_default();
+            // A successful Code response can have no short window. Only its own
+            // timestamp may satisfy the polling guard, never the separate web clock.
+            let fetched_at = fetched_at.or_else(|| {
+                runtime
+                    .filter(|rt| month.live && rt.quota_fetch == QuotaFetchStatus::Live)
+                    .and_then(|rt| rt.last_quota.as_ref().map(|(_, at)| *at))
+            });
+            let monthly_error = runtime
+                .filter(|rt| kimi && !rt.last_quota.as_ref().is_some_and(|(q, _)| q.business))
+                .and_then(|rt| rt.monthly_error.clone());
             let deepseek_balance = runtime
                 .and_then(|rt| rt.last_balance.clone())
                 .map(|(b, _)| b);
@@ -1811,14 +1943,56 @@ fn assemble_panel_state_with(
                         .is_some_and(|b| deepseek_needs_low_warning(b, deepseek_threshold))
             } else {
                 error.is_none()
-                    && (quota
-                        .as_ref()
-                        .is_some_and(|q| needs_low_warning(q, threshold))
-                        || monthly
+                    && (quota.as_ref().is_some_and(|q| match glm_window_trust {
+                        Some((five, week)) => {
+                            (five
+                                && q.five_hour
+                                    .as_ref()
+                                    .is_some_and(|d| d.percent_remaining < threshold))
+                                || (week
+                                    && q.weekly
+                                        .as_ref()
+                                        .is_some_and(|d| d.percent_remaining < threshold))
+                        }
+                        None => needs_low_warning(q, threshold),
+                    }) || (month.live
+                        && month
+                            .info
                             .as_ref()
-                            .is_some_and(|m| m.total_pct >= 100.0 - threshold))
+                            .is_some_and(|m| monthly_needs_low_warning(m.total_pct, threshold))))
             };
+            let preferences = &settings.quota_assistant;
+            let risk_enabled = preferences
+                .accounts
+                .get(&account.id)
+                .copied()
+                .unwrap_or_default()
+                .allows(
+                    preferences.defaults,
+                    kimicodebar::quota_assistant::notifications::Event::Risk,
+                    false,
+                );
+            let mut estimates = Vec::new();
+            if error.is_none() && (preferences.analysis || risk_enabled) {
+                if let (Some(rt), Some(q)) = (runtime, quota.as_ref()) {
+                    estimates = quota_view::quota_estimates(
+                        rt,
+                        q,
+                        glm_window_trust.unwrap_or((true, true)),
+                        now,
+                        freshness,
+                    );
+                }
+                estimates.extend(month.budget(now, freshness));
+            }
             AccountPanel {
+                glm_window_trust,
+                estimates,
+                recovered_at: runtime.and_then(|rt| rt.recovered_at),
+                monthly_sampled_at: month.sampled_at,
+                monthly_live: month.live,
+                monthly_from_quota: month.from_quota,
+                monthly_conflict: month.conflict,
                 account: account.clone(),
                 credential: has_credential(&account.id),
                 quota,
@@ -1826,7 +2000,7 @@ fn assemble_panel_state_with(
                 error,
                 quota_fetch: runtime.map(|rt| rt.quota_fetch).unwrap_or_default(),
                 low_warning,
-                monthly,
+                monthly: month.info,
                 monthly_error,
                 deepseek_balance,
             }
@@ -1847,7 +2021,10 @@ pub(crate) fn any_low_warning(panel: &PanelState) -> bool {
 /// `CachedQuota.quota` 非 Option，DeepSeek 账号无配额时以 `KimiQuota::default()`
 /// 落盘占位，缓存预热后与真配额在类型上无法区分，取时间链路须显式跳过
 fn quota_is_placeholder(quota: &KimiQuota) -> bool {
-    quota.weekly.is_none() && quota.five_hour.is_none() && quota.total.is_none()
+    quota.weekly.is_none()
+        && quota.five_hour.is_none()
+        && quota.total.is_none()
+        && quota.usage_monthly.is_none()
 }
 
 /// 该账号配额中最差（最低）的剩余百分比：weekly / five_hour / total 三者最小
@@ -1860,6 +2037,33 @@ fn worst_window_pct(quota: &KimiQuota) -> Option<f64> {
     .into_iter()
     .flatten()
     .reduce(f64::min)
+}
+
+impl AccountPanel {
+    pub(crate) fn quota_summary(&self, lang: i18n::Lang) -> String {
+        let mut parts = Vec::new();
+        if let Some(quota) = &self.quota {
+            let base = i18n::quota_summary(lang, quota);
+            if !base.is_empty() {
+                parts.push(base);
+            }
+            if let Some(total) = &quota.total {
+                let label = match lang {
+                    i18n::Lang::Zh => "总额剩余",
+                    i18n::Lang::En => "Total left",
+                };
+                parts.push(format!("{label} {:.0}%", total.percent_remaining));
+            }
+        }
+        if let Some(monthly) = self.active_monthly() {
+            let label = match lang {
+                i18n::Lang::Zh => "月剩余",
+                i18n::Lang::En => "Monthly left",
+            };
+            parts.push(format!("{label} {:.1}%", 100.0 - monthly.total_pct));
+        }
+        parts.join(" · ")
+    }
 }
 
 /// 托盘 tooltip 的附加行：最差账号（剩余百分比最低、且最近刷新成功）的摘要，
@@ -1883,8 +2087,14 @@ pub(crate) fn worst_account_tooltip(panel: &PanelState, lang: i18n::Lang) -> Opt
                     };
                 Some((a, severity, i18n::deepseek_summary(lang, balance)))
             } else {
-                let quota = a.quota.as_ref()?;
-                worst_window_pct(quota).map(|pct| (a, pct, i18n::quota_summary(lang, quota)))
+                let pct = a
+                    .quota
+                    .as_ref()
+                    .and_then(worst_window_pct)
+                    .into_iter()
+                    .chain(a.active_monthly().map(|m| 100.0 - m.total_pct))
+                    .reduce(f64::min)?;
+                Some((a, pct, a.quota_summary(lang)))
             }
         })
         .min_by(|x, y| x.1.partial_cmp(&y.1).unwrap_or(std::cmp::Ordering::Equal))
@@ -2001,11 +2211,16 @@ mod tests {
     fn app_settings_dto_roundtrip_covers_widget_auto_hide() {
         // storage → DTO：非默认值（false）透出
         let stored = storage::Settings {
+            widget_auto_dock: false,
+            widget_always_on_top: false,
             widget_auto_hide: false,
             ..Default::default()
         };
         let dto = AppSettings::from(stored);
         assert!(!dto.widget_auto_hide);
+        assert!(!dto.widget_auto_dock);
+        assert!(!dto.widget_always_on_top);
+        assert!(!storage::Settings::from(dto.clone()).widget_auto_dock);
 
         // DTO → storage：字段带回
         assert!(!storage::Settings::from(dto).widget_auto_hide);
@@ -2024,6 +2239,8 @@ mod tests {
         )
         .unwrap();
         assert!(dto.widget_auto_hide);
+        assert!(dto.widget_auto_dock);
+        assert!(dto.widget_always_on_top);
     }
 
     // ---- 多账号状态组装 ----
@@ -2057,14 +2274,15 @@ mod tests {
         }
     }
 
-    fn quota_with_weekly(percent_remaining: f64) -> KimiQuota {
+    fn quota_with_five_hour(percent_remaining: f64) -> KimiQuota {
         KimiQuota {
-            weekly: Some(QuotaDetail {
+            five_hour: Some(QuotaDetail {
                 used: 100.0 - percent_remaining,
                 limit: 100.0,
                 remaining: percent_remaining,
                 reset_time: None,
                 percent_remaining,
+                ..Default::default()
             }),
             ..Default::default()
         }
@@ -2092,15 +2310,20 @@ mod tests {
         inner.accounts.insert(
             "id-1".to_string(),
             AccountRuntime {
+                quota_windows: Default::default(),
+                glm_window_trust: Default::default(),
+                recovered_at: None,
+                monthly_live: false,
                 error: None,
                 error_category: None,
                 quota_fetch: QuotaFetchStatus::Live,
-                last_quota: Some((quota_with_weekly(87.0), 1_900_000_000)),
+                last_quota: Some((quota_with_five_hour(87.0), 1_900_000_000)),
                 last_raw_response: Some(("raw".to_string(), 1_900_000_000)),
                 monthly: Some(MonthlyInfo {
                     total_pct: 16.12,
                     kimi_pct: 11.12,
                     code_pct: 5.0,
+                    breakdown_unavailable: false,
                     reset_time: None,
                 }),
                 monthly_error: None,
@@ -2115,10 +2338,14 @@ mod tests {
         inner.accounts.insert(
             "id-2".to_string(),
             AccountRuntime {
+                quota_windows: Default::default(),
+                glm_window_trust: Default::default(),
+                recovered_at: None,
+                monthly_live: false,
                 error: Some("凭证无效或已过期，请在设置中重新配置".to_string()),
                 error_category: Some(ErrorCategory::Unauthorized),
                 quota_fetch: QuotaFetchStatus::Failed,
-                last_quota: Some((quota_with_weekly(5.0), 1_899_000_000)),
+                last_quota: Some((quota_with_five_hour(5.0), 1_899_000_000)),
                 last_raw_response: None,
                 monthly: None,
                 monthly_error: Some("月度数据刷新失败".to_string()),
@@ -2170,8 +2397,12 @@ mod tests {
         inner.accounts.insert(
             "id-1".to_string(),
             AccountRuntime {
+                quota_windows: Default::default(),
+                glm_window_trust: Default::default(),
+                recovered_at: None,
+                monthly_live: false,
                 error: None,
-                last_quota: Some((quota_with_weekly(8.0), 1_900_000_000)),
+                last_quota: Some((quota_with_five_hour(8.0), 1_900_000_000)),
                 ..AccountRuntime::default()
             },
         );
@@ -2179,8 +2410,12 @@ mod tests {
         inner.accounts.insert(
             "id-2".to_string(),
             AccountRuntime {
+                quota_windows: Default::default(),
+                glm_window_trust: Default::default(),
+                recovered_at: None,
+                monthly_live: false,
                 error: Some("网络错误，展示缓存数据".to_string()),
-                last_quota: Some((quota_with_weekly(3.0), 1_899_000_000)),
+                last_quota: Some((quota_with_five_hour(3.0), 1_899_000_000)),
                 ..AccountRuntime::default()
             },
         );
@@ -2204,11 +2439,17 @@ mod tests {
         inner.accounts.insert(
             "id-1".to_string(),
             AccountRuntime {
+                quota_windows: Default::default(),
+                glm_window_trust: Default::default(),
+                recovered_at: None,
+                monthly_live: true,
+                monthly_fetched_at: Some(now_unix()),
                 error: None,
                 monthly: Some(MonthlyInfo {
                     total_pct: 85.0, // 已用 85% ≥ 100-20 → 低额
                     kimi_pct: 80.0,
                     code_pct: 5.0,
+                    breakdown_unavailable: false,
                     reset_time: None,
                 }),
                 ..AccountRuntime::default()
@@ -2225,8 +2466,71 @@ mod tests {
             total_pct,
             kimi_pct: total_pct,
             code_pct: 0.0,
+            breakdown_unavailable: false,
             reset_time: None,
         }
+    }
+
+    #[test]
+    fn monthly_low_threshold_controls_snapshot_and_tray() {
+        const AT: i64 = 1_700_000_000;
+        let mut settings = settings_with_accounts(vec![account("id-1", "Kimi")], 30.0);
+        let mut inner = Inner::default();
+        for (threshold, used, low) in [
+            (30.0, 70.0, false),
+            (30.0, 70.1, true),
+            (30.0, 69.9, false),
+            (20.0, 80.1, true),
+            (20.0, 80.0, false),
+            (20.0, 79.9, false),
+            (1.0, 99.0, false),
+            (1.0, 99.1, true),
+            (1.0, 100.0, true),
+            (99.0, 1.0, false),
+            (99.0, 1.1, true),
+        ] {
+            settings.warn_threshold_pct = threshold;
+            inner.accounts.insert(
+                "id-1".to_owned(),
+                AccountRuntime {
+                    last_quota: Some((quota_with_five_hour(100.0), AT)),
+                    monthly: Some(monthly_info(used)),
+                    monthly_fetched_at: Some(now_unix()),
+                    monthly_live: true,
+                    quota_fetch: QuotaFetchStatus::Live,
+                    ..Default::default()
+                },
+            );
+            let panel = assemble_panel_state_with(&inner, &settings, &|_| true);
+            assert_eq!(
+                panel.accounts[0].low_warning, low,
+                "threshold {threshold}, used {used}"
+            );
+            assert_eq!(
+                any_low_warning(&panel),
+                low,
+                "threshold {threshold}, used {used}"
+            );
+        }
+
+        settings.warn_threshold_pct = 30.0;
+        let runtime = inner.accounts.get_mut("id-1").unwrap();
+        runtime.monthly = Some(monthly_info(70.0));
+        runtime.last_quota = Some((quota_with_five_hour(0.0), AT));
+        assert!(any_low_warning(&assemble_panel_state_with(
+            &inner,
+            &settings,
+            &|_| true
+        )));
+
+        let runtime = inner.accounts.get_mut("id-1").unwrap();
+        runtime.monthly = Some(monthly_info(100.0));
+        runtime.error = Some("refresh failed".into());
+        assert!(!any_low_warning(&assemble_panel_state_with(
+            &inner,
+            &settings,
+            &|_| true
+        )));
     }
 
     /// 事故回归（2026-11-19 实机）：refresh_token 401 触发自动清除凭证后，
@@ -2344,16 +2648,24 @@ mod tests {
         inner.accounts.insert(
             "id-1".to_string(),
             AccountRuntime {
+                quota_windows: Default::default(),
+                glm_window_trust: Default::default(),
+                recovered_at: None,
+                monthly_live: false,
                 error: None,
-                last_quota: Some((quota_with_weekly(50.0), 1)),
+                last_quota: Some((quota_with_five_hour(50.0), 1)),
                 ..AccountRuntime::default()
             },
         );
         inner.accounts.insert(
             "id-2".to_string(),
             AccountRuntime {
+                quota_windows: Default::default(),
+                glm_window_trust: Default::default(),
+                recovered_at: None,
+                monthly_live: false,
                 error: None,
-                last_quota: Some((quota_with_weekly(9.0), 1)),
+                last_quota: Some((quota_with_five_hour(9.0), 1)),
                 ..AccountRuntime::default()
             },
         );
@@ -2368,15 +2680,19 @@ mod tests {
         let settings1 = settings_with_accounts(vec![account("id-1", "账号 1")], 20.0);
         let panel1 = assemble_panel_state_with(&inner, &settings1, &|_| true);
         let tip1 = worst_account_tooltip(&panel1, i18n::Lang::Zh).unwrap();
-        assert!(tip1.starts_with("\n7天剩余"), "实际: {tip1}");
+        assert!(tip1.starts_with("\n5h剩余"), "实际: {tip1}");
 
         // 全部账号刷新失败：无 tooltip 摘要
         let mut inner_fail = Inner::default();
         inner_fail.accounts.insert(
             "id-1".to_string(),
             AccountRuntime {
+                quota_windows: Default::default(),
+                glm_window_trust: Default::default(),
+                recovered_at: None,
+                monthly_live: false,
                 error: Some("网络错误，展示缓存数据".to_string()),
-                last_quota: Some((quota_with_weekly(9.0), 1)),
+                last_quota: Some((quota_with_five_hour(9.0), 1)),
                 ..AccountRuntime::default()
             },
         );
@@ -2522,6 +2838,10 @@ mod tests {
         inner.accounts.insert(
             "ds-1".to_string(),
             AccountRuntime {
+                quota_windows: Default::default(),
+                glm_window_trust: Default::default(),
+                recovered_at: None,
+                monthly_live: false,
                 error: None,
                 last_balance: Some((deepseek_balance(true, 3.20), 1_900_000_000)),
                 ..AccountRuntime::default()
@@ -2539,6 +2859,10 @@ mod tests {
         inner.accounts.insert(
             "ds-1".to_string(),
             AccountRuntime {
+                quota_windows: Default::default(),
+                glm_window_trust: Default::default(),
+                recovered_at: None,
+                monthly_live: false,
                 error: None,
                 last_balance: Some((deepseek_balance(false, 100.0), 1_900_000_000)),
                 ..AccountRuntime::default()
@@ -2559,6 +2883,10 @@ mod tests {
         inner.accounts.insert(
             "ds-1".to_string(),
             AccountRuntime {
+                quota_windows: Default::default(),
+                glm_window_trust: Default::default(),
+                recovered_at: None,
+                monthly_live: false,
                 error: None,
                 last_balance: Some((deepseek_balance(true, 12.34), 1_900_000_000)),
                 ..AccountRuntime::default()
@@ -2572,6 +2900,10 @@ mod tests {
         inner.accounts.insert(
             "ds-1".to_string(),
             AccountRuntime {
+                quota_windows: Default::default(),
+                glm_window_trust: Default::default(),
+                recovered_at: None,
+                monthly_live: false,
                 error: Some("凭证无效或已过期，请在设置中重新配置".to_string()),
                 last_balance: Some((deepseek_balance(true, 0.0), 1_899_000_000)),
                 ..AccountRuntime::default()
@@ -2614,7 +2946,7 @@ mod tests {
     fn quota_is_placeholder_distinguishes_default_from_real() {
         assert!(quota_is_placeholder(&KimiQuota::default()));
         // 真 Kimi 配额至少有一个窗口
-        assert!(!quota_is_placeholder(&quota_with_weekly(87.0)));
+        assert!(!quota_is_placeholder(&quota_with_five_hour(87.0)));
         // 会员档位/Booster 不算窗口，仅有它们仍是占位
         let meta_only = KimiQuota {
             membership_level: Some("basic".to_string()),
@@ -2630,8 +2962,12 @@ mod tests {
         inner.accounts.insert(
             "id-1".to_string(),
             AccountRuntime {
+                quota_windows: Default::default(),
+                glm_window_trust: Default::default(),
+                recovered_at: None,
+                monthly_live: false,
                 error: None,
-                last_quota: Some((quota_with_weekly(87.0), 1_900_000_000)),
+                last_quota: Some((quota_with_five_hour(87.0), 1_900_000_000)),
                 ..AccountRuntime::default()
             },
         );
@@ -2649,14 +2985,22 @@ mod tests {
         inner.accounts.insert(
             "id-1".to_string(),
             AccountRuntime {
+                quota_windows: Default::default(),
+                glm_window_trust: Default::default(),
+                recovered_at: None,
+                monthly_live: false,
                 error: None,
-                last_quota: Some((quota_with_weekly(50.0), 1)),
+                last_quota: Some((quota_with_five_hour(50.0), 1)),
                 ..AccountRuntime::default()
             },
         );
         inner.accounts.insert(
             "ds-1".to_string(),
             AccountRuntime {
+                quota_windows: Default::default(),
+                glm_window_trust: Default::default(),
+                recovered_at: None,
+                monthly_live: false,
                 error: None,
                 last_balance: Some((deepseek_balance(true, 3.20), 1)),
                 ..AccountRuntime::default()
@@ -2699,6 +3043,7 @@ mod tests {
             remaining: percent_remaining,
             reset_time: None,
             percent_remaining,
+            ..Default::default()
         };
         KimiQuota {
             five_hour: Some(detail(five_hour_remaining)),
@@ -2796,6 +3141,10 @@ mod tests {
         inner.accounts.insert(
             "glm-1".to_string(),
             AccountRuntime {
+                quota_windows: Default::default(),
+                glm_window_trust: (true, true),
+                recovered_at: None,
+                monthly_live: false,
                 error: None,
                 last_quota: Some((glm_quota(15.0, 60.0), 1_900_000_000)),
                 ..AccountRuntime::default()
@@ -2821,6 +3170,10 @@ mod tests {
         inner.accounts.insert(
             "glm-1".to_string(),
             AccountRuntime {
+                quota_windows: Default::default(),
+                glm_window_trust: Default::default(),
+                recovered_at: None,
+                monthly_live: false,
                 error: None,
                 last_quota: Some((glm_quota(57.5, 39.0), 1_900_000_000)),
                 ..AccountRuntime::default()
@@ -2833,6 +3186,10 @@ mod tests {
         inner.accounts.insert(
             "glm-1".to_string(),
             AccountRuntime {
+                quota_windows: Default::default(),
+                glm_window_trust: Default::default(),
+                recovered_at: None,
+                monthly_live: false,
                 error: Some("网络错误，展示缓存数据".to_string()),
                 last_quota: Some((glm_quota(0.0, 0.0), 1_899_000_000)),
                 ..AccountRuntime::default()
@@ -2858,6 +3215,10 @@ mod tests {
         inner.accounts.insert(
             "glm-1".to_string(),
             AccountRuntime {
+                quota_windows: Default::default(),
+                glm_window_trust: Default::default(),
+                recovered_at: None,
+                monthly_live: false,
                 error: None,
                 last_quota: Some((glm_quota(36.0, 87.0), 1)),
                 ..AccountRuntime::default()
@@ -2931,6 +3292,7 @@ mod tests {
                     total_pct: 74.21,
                     kimi_pct: 70.0,
                     code_pct: 4.21,
+                    breakdown_unavailable: false,
                     reset_time: None,
                 }),
                 monthly_expired: true,
@@ -3794,7 +4156,7 @@ mod tests {
         inner.accounts.insert(
             "k-1".to_string(),
             AccountRuntime {
-                last_quota: Some((quota_with_weekly(87.0), now - 10)),
+                last_quota: Some((quota_with_five_hour(87.0), now - 10)),
                 monthly: Some(monthly_info(31.4)),
                 monthly_fetched_at: Some(now - 3600),
                 monthly_error_category: Some(ErrorCategory::Unauthorized),
@@ -3908,7 +4270,7 @@ mod tests {
         std::fs::write(
             dir.join(format!("cache-{acc_id}.json")),
             serde_json::json!({
-                "quota": quota_with_weekly(87.0),
+                "quota": quota_with_five_hour(87.0),
                 "fetched_at": 1_700_000_000,
                 "monthly": { "total_pct": 31.4, "kimi_pct": 30.0, "code_pct": 1.4 },
                 "monthly_expired": false

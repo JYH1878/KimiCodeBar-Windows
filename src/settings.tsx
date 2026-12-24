@@ -25,6 +25,7 @@ import { AccountsCard } from "./components/AccountsCard";
 import { BackgroundRow } from "./components/BackgroundRow";
 import { DataHealthCard } from "./components/DataHealthCard";
 import { HotkeyInput } from "./components/HotkeyInput";
+import { QuotaSettings, defaultQuotaPreferences } from "./components/QuotaSettings";
 
 /** 通用设置表单的本地状态（数字输入框先按字符串持有，保存时解析钳制） */
 interface GeneralForm {
@@ -32,6 +33,7 @@ interface GeneralForm {
   /** 刷新模式：true=自适应（活跃时 1 分钟，静默按固定间隔），默认 true */
   adaptiveRefresh: boolean;
   lowWarn: boolean;
+  quotaAssistant: ReturnType<typeof defaultQuotaPreferences>;
   threshold: string;
   /** DeepSeek 低余额告警线（人民币元，默认 5） */
   deepseekThreshold: string;
@@ -49,11 +51,13 @@ interface GeneralForm {
   /** 桌面悬浮球开关（issue #58，默认关；翻转随保存生效，后端建/毁窗口） */
   widgetEnabled: boolean;
   widgetMode: AppSettings["widget_mode"];
+  widgetAutoDock: boolean;
+  widgetAlwaysOnTop: boolean;
   /** 悬浮球「全屏应用时自动隐藏」（默认开；关 = 球常驻，被藏的球随保存恢复） */
   widgetAutoHide: boolean;
   /** 悬浮球不透明度 0.3–1.0（滑块按百分比展示/编辑） */
   widgetOpacity: number;
-  /** 悬浮球中心数字口径（"auto"/"five_hour"/"weekly"；保存时 auto→null） */
+  /** 悬浮球中心数字口径（auto / five_hour / weekly / monthly）。保存时 auto 转为 null。 */
   widgetCenter: string;
   /** 悬浮球显示账号（"auto" 或账号 id；保存时 auto→null） */
   widgetAccount: string;
@@ -72,6 +76,7 @@ function SettingsApp() {
     refreshMin: "5",
     adaptiveRefresh: true,
     lowWarn: true,
+    quotaAssistant: defaultQuotaPreferences(),
     threshold: "20",
     deepseekThreshold: "5",
     autostart: false,
@@ -82,6 +87,8 @@ function SettingsApp() {
     extraDirs: "",
     widgetEnabled: false,
     widgetMode: "ball",
+    widgetAutoDock: true,
+    widgetAlwaysOnTop: true,
     widgetAutoHide: true,
     widgetOpacity: 1,
     widgetCenter: "auto",
@@ -120,11 +127,16 @@ function SettingsApp() {
   );
   const [generalOpen, setGeneralOpen] = useState(false);
   const [widgetOpen, setWidgetOpen] = useState(false);
+  const widgetSection = useRef<HTMLElement>(null);
+  // Menu toggles should update the persistent settings window without erasing
+  // unrelated edits when a background or language broadcast arrives.
+  const widgetPreferences = useRef<{ dock: boolean; top: boolean } | null>(null);
   const [diagOpen, setDiagOpen] = useState(false);
   // 账号列表（悬浮球「显示账号」下拉的选项来源）
   const [accounts, setAccounts] = useState<Account[]>([]);
   // 面板「+」定位信号：收到 settings-navigate("account-add") 时递增，账号卡滚动聚焦添加表单
   const [addFocusTick, setAddFocusTick] = useState(0);
+  const [zcodeFocusTick, setZcodeFocusTick] = useState(0);
   // 预设背景 id（纯 CSS 渐变 class）；null = 未选预设
   const [bgPreset, setBgPreset] = useState<string | null>(null);
   // 自定义背景图（kimibg:// 协议 URL）；null = 无图
@@ -165,10 +177,15 @@ function SettingsApp() {
         if (!alive) return;
         setSettings(s);
         setAccounts(accountList);
+        const widget = widgetPreferences.current ?? {
+          dock: s.widget_auto_dock ?? true, top: s.widget_always_on_top ?? true,
+        };
+        widgetPreferences.current = widget;
         setForm({
           refreshMin: String(s.refresh_interval_min),
           adaptiveRefresh: s.adaptive_refresh,
           lowWarn: s.low_warn_enabled,
+          quotaAssistant: s.quota_assistant ?? defaultQuotaPreferences(),
           threshold: String(s.warn_threshold_pct),
           deepseekThreshold: String(s.deepseek_warn_threshold),
           autostart: s.autostart,
@@ -179,6 +196,8 @@ function SettingsApp() {
           extraDirs: (s.extra_scan_dirs ?? []).join("\n"),
           widgetEnabled: s.widget_enabled,
           widgetMode: s.widget_mode ?? "ball",
+          widgetAutoDock: widget.dock,
+          widgetAlwaysOnTop: widget.top,
           widgetAutoHide: s.widget_auto_hide,
           widgetOpacity: s.widget_opacity,
           widgetCenter: s.widget_center_metric ?? "auto",
@@ -198,6 +217,17 @@ function SettingsApp() {
     const unlistenSettings = onSettingsChanged((s) => {
       void i18n.changeLanguage(resolveLang(s.language));
       syncBackground(s.background_preset, s.background_image);
+      const previous = widgetPreferences.current;
+      const dock = s.widget_auto_dock ?? true;
+      const top = s.widget_always_on_top ?? true;
+      widgetPreferences.current = { dock, top };
+      if (previous?.dock !== dock || previous?.top !== top) {
+        setForm(f => ({
+          ...f,
+          widgetAutoDock: previous?.dock === dock ? f.widgetAutoDock : dock,
+          widgetAlwaysOnTop: previous?.top === top ? f.widgetAlwaysOnTop : top,
+        }));
+      }
     });
     // 面板「+」等入口的定位请求：展开对应卡片并滚动聚焦（「+」→ 添加账号表单；数据健康 → 健康卡）
     const unlistenNavigate = onSettingsNavigate((section) => {
@@ -206,6 +236,12 @@ function SettingsApp() {
         setAddFocusTick((n) => n + 1);
       } else if (section === "data-health") {
         setHealthOpen(true);
+      } else if (section === "zcode-attribution") {
+        setAccountsOpen(true);
+        setZcodeFocusTick((n) => n + 1);
+      } else if (section === "widget") {
+        setWidgetOpen(true);
+        requestAnimationFrame(() => widgetSection.current?.scrollIntoView({ block: "start" }));
       }
     });
     return () => {
@@ -281,6 +317,7 @@ function SettingsApp() {
       refresh_interval_min: refreshMin,
       adaptive_refresh: form.adaptiveRefresh,
       low_warn_enabled: form.lowWarn,
+      quota_assistant: form.quotaAssistant,
       warn_threshold_pct: threshold,
       deepseek_warn_threshold: deepseekThreshold,
       autostart: form.autostart,
@@ -298,6 +335,8 @@ function SettingsApp() {
       // 悬浮球（issue #58）：位置/贴边三字段不透传（后端 merge 保留磁盘值，只由拖拽命令落盘）
       widget_enabled: form.widgetEnabled,
       widget_mode: form.widgetMode,
+      widget_auto_dock: form.widgetAutoDock,
+      widget_always_on_top: form.widgetAlwaysOnTop,
       widget_auto_hide: form.widgetAutoHide,
       widget_opacity: Math.min(1, Math.max(0.3, form.widgetOpacity)),
       widget_center_metric: form.widgetCenter === "auto" ? null : form.widgetCenter,
@@ -424,11 +463,16 @@ function SettingsApp() {
         open={accountsOpen}
         onToggle={() => setAccountsOpen((v) => !v)}
         addFocusTick={addFocusTick}
+        zcodeFocusTick={zcodeFocusTick}
       />
 
       {/* B. 数据来源与健康状态（折叠卡片）：各账号适用来源的上次成功时间 / 新鲜度 /
           失败类别，本地日志各来源的扫描状态，未归属 Token 与未识别日志汇总 */}
-      <DataHealthCard open={healthOpen} onToggle={() => setHealthOpen((v) => !v)} />
+      <DataHealthCard open={healthOpen} onToggle={() => setHealthOpen((v) => !v)}
+        onZcode={() => {
+          setAccountsOpen(true);
+          setZcodeFocusTick((n) => n + 1);
+        }} />
 
       {/* D. 通用设置（折叠卡片） */}
       <section className="scard">
@@ -570,6 +614,8 @@ function SettingsApp() {
               imageSet={settings.background_image != null}
               onChanged={() => void reloadSettings()}
             />
+            <QuotaSettings value={form.quotaAssistant} accounts={accounts} legacy={form.lowWarn}
+              onChange={(quotaAssistant) => setForm((previous) => ({ ...previous, quotaAssistant }))} />
             {generalError !== null && <p className="hint-err">{generalError}</p>}
             <div className="row-end">
               {generalSaved && <span className="hint-ok" role="status">{t("settings.general.saved")}</span>}
@@ -588,7 +634,7 @@ function SettingsApp() {
       </section>
 
       {/* E. 悬浮球（折叠卡片，issue #58）：开关 / 透明度 / 中心数字口径 / 显示账号 */}
-      <section className="scard widget-settings">
+      <section className="scard widget-settings" ref={widgetSection}>
         <button
           type="button"
           className="collapse-head"
@@ -624,6 +670,25 @@ function SettingsApp() {
             <p className="hint-muted widget-mode-hint">
               {form.widgetMode === "bar" ? t("settings.widget.barHint") : t("settings.widget.ballHint")}
             </p>
+            <div className="form-row">
+              <label htmlFor="widget-auto-dock">{t("settings.widget.autoDock")}</label>
+              <input
+                id="widget-auto-dock"
+                type="checkbox"
+                checked={form.widgetAutoDock}
+                onChange={(e) => setForm((f) => ({ ...f, widgetAutoDock: e.target.checked }))}
+              />
+            </div>
+            <p className="hint-muted">{t("settings.widget.autoDockHint")}</p>
+            <div className="form-row">
+              <label htmlFor="widget-always-on-top">{t("settings.widget.alwaysOnTop")}</label>
+              <input
+                id="widget-always-on-top"
+                type="checkbox"
+                checked={form.widgetAlwaysOnTop}
+                onChange={(e) => setForm((f) => ({ ...f, widgetAlwaysOnTop: e.target.checked }))}
+              />
+            </div>
             <div className="form-row">
               <label htmlFor="widget-auto-hide">{t("settings.widget.autoHide")}</label>
               <input
@@ -662,6 +727,7 @@ function SettingsApp() {
                 <option value="auto">{t("settings.widget.centerAuto")}</option>
                 <option value="five_hour">{t("settings.widget.centerFiveHour")}</option>
                 <option value="weekly">{t("settings.widget.centerWeekly")}</option>
+                <option value="monthly">{t("settings.widget.centerMonthly")}</option>
               </select>
             </div>
             <div className="form-row">

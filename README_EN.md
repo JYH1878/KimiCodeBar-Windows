@@ -20,24 +20,29 @@ Built with **Tauri 2 + Rust + React**: installer under 5 MB, ~10–20 MB RAM in 
 ## Features
 
 - **System tray app**: left-click pops up the usage panel (positioned above the tray icon, auto-hides on focus loss); right-click menu (Refresh / Settings / Exit)
-- **Dual quota windows**: used percentage, remaining amount and reset countdown for both the 7-day and 5-hour rolling windows
-- **Floating widget**: choose Orbit or a compact dual rail in Settings. Orbit shows the tightest quota window by default and can be pinned to a specific window. The dual rail shows the 5-hour and 7-day quotas. Balance accounts show the amount. Drag the widget to the left, right, or top edge of the desktop work area to collapse it. Hover to expand, move away to collapse, or click to open the panel. Account selection, opacity and full-screen auto-hide are configurable. The widget is off by default.
-- **Membership & wallet**: shows membership tier (Andante / Moderato / Allegretto / Allegro), Booster wallet balance and monthly usage
-- **Monthly totals**: combined Kimi + Code monthly usage from the web console (paste the web refresh_token once in Settings; the app renews it automatically)
+- **Plan limits** Personal Kimi accounts show the rolling 5-hour window and shared monthly allowance. [Both legacy and new personal plans have no weekly limit](https://www.kimi.com/en/help/kimi-code/benefits). A verified business workspace can still have a weekly limit.
+- **Floating widget**: enable Orbit or the compact bar in Settings. Orbit shows the tightest quota window by default and can be pinned to a specific period. The bar shows the available windows. If a pinned window is unavailable, Orbit falls back to the lowest remaining percentage. Balance accounts show the amount. Choose an account, adjust opacity, keep the widget on top or hide it during full-screen apps.
+  - Click to refresh usage or double-click to open the panel. Right-click to toggle docking or always-on-top, open widget settings or hide the widget until you save settings again or restart the app.
+  - Drag to the left, right or top edge of the work area. Release when the widget dims and a strip appears, or drag back to cancel. Move onto the strip to bring back the orb or bar, then hover over it for details. The widget folds away 2 seconds after you leave.
+- **Membership and wallet** View your subscription name, Booster balance and monthly spending.
+- **Monthly usage** The panel prefers the shared total reported by Code and shows Kimi and Code separately when a breakdown is available. An optional web login for the same account can supply missing monthly data.
 - **Local token stats**: See usage by account for today and yesterday, the seven-day trend and the model breakdown. Supports Kimi Code, Claude Code, Codex, OpenCode and ZCode, including identifiable subagent and workflow calls. Multiple Kimi Code homes and running WSL distributions are supported. Register up to five extra keys per account in Settings for local attribution.
 - **Usage details**: Open Settings → Data sources & health → Usage details. Filter by account, tool or date and select a session to see individual calls. Recorded usage survives source log cleanup. The first import depends on the logs still available.
-- **Usage trend chart**: a local 24-hour chart for the 7-day and 5-hour windows. The axis uses local time. Hover or use the arrow keys to inspect a sample and its used percentages. The chart breaks the lines and hatches gaps longer than 30 minutes. Today’s usage also shows that day’s change in official weekly quota usage for Kimi and GLM.
+- **ZCode membership attribution**: In Settings → Account management, verify the ZCode login and link Personal Coding Plan and Start Plan separately. Unlink before switching users on the same plan. Preview, assign and undo verified unassigned calls for today, the last 7 or 30 days, or a custom date range.
+- **Usage trend chart** View recorded usage for the last 24 hours in local time. Hover or use the arrow keys to inspect samples. Gaps longer than 30 minutes are hatched. Only accounts with a weekly limit show the share used today.
 - **Light / dark theme**: follows the system or switch manually
 - **Panel background**: choose a preset gradient, native Windows frosted glass, or a custom image (PNG / JPG / WebP, up to 10 MB). The app uses a solid background when the Windows effect is unavailable.
 - **Panel mascot**: an animated blue dumpling (vector SVG) in the bottom-left corner of the panel — blinks and glances around, adapts to light/dark themes; purely decorative
 - **Multi-account**: up to 10 accounts, one per panel page with a phone-style horizontal pager (wheel / drag / dot navigation, plus a trailing "+" for quick add); manage accounts in Settings (rename / reorder / delete). Legacy single-account data migrates to "Account 1" automatically on upgrade
-- **Overview page**: the panel opens on an "Overview" page that shows every account at a glance — Kimi / GLM accounts get two mini progress bars (5-hour & 7-day: used %, remaining and reset countdown), DeepSeek accounts show their CNY balance; low-quota accounts are highlighted in red; click any row to jump straight to that account's detail page, with wheel / drag / dot paging unchanged. In minimal mode it collapses to one line of key numbers per account
+- **Quota status** Recent activity can trigger a 5-hour forecast when you may reach the limit before reset. With at least 24 hours left, weekly and monthly allowances show how much you could use per day if spread evenly until reset. This reference does not reset daily. Hover or focus for details. Forecasts, notifications and quiet hours are independent, so low-quota alerts can stay on when forecasts are off.
+- **Tray overview**: Switch between quota, account usage and tool usage. Drag a reorder handle or focus it and press Alt + Up/Down to move an account. Both usage views use the same deduplicated ledger for today, yesterday and the last 7 days.
+- **Overview** See the remaining quota and reset time or CNY balance for each account. Low accounts appear in red. Click a row for details, or use the wheel, swipes and page dots. Minimal mode keeps the key readings.
 - **DeepSeek balance**: Add an account with a DeepSeek platform API key. The detail page shows the total balance, granted and topped-up amounts, and account status. Amounts and alert thresholds use CNY. A valid balance below the threshold (default ¥5, adjustable) triggers an amount alert. If a valid CNY amount is unavailable, the app shows the balance as unknown. An account reported as unavailable can trigger a red alert independently.
-- **GLM Coding Plan quota**: Zhipu GLM Coding Plan accounts join as a new account type — paste a platform API key to get a dedicated panel page with 5-hour / weekly quota windows (credit-based plans show real credit balances), plan tier and reset countdown; low remaining triggers the same red alert
+- **GLM Coding Plan** See your 5-hour and weekly quotas, credit balances, plan tier and reset time. Use the [key for your personal or team plan](https://docs.bigmodel.cn/cn/coding-plan/notice/api-key-management). Team accounts also need the organization and project IDs.
 - **Two sign-in methods**
   - **API Key**: paste a `sk-kimi-` key, stored in Windows Credential Manager
   - **Account authorization**: OAuth device flow (same as the Kimi Code CLI), one-click browser authorization with automatic token refresh
-  - Credentials are configured per account; each account can also paste a web refresh_token to view its monthly totals
+  - Configure credentials per account. An optional web login can supply monthly usage and the plan name.
 - **Adaptive refresh**: polls every 5 minutes by default (1–60 min configurable); tightens to 1-minute polling while a local Kimi session is active (new token usage within the last 10 minutes) and relaxes back when idle — switchable to fixed mode in Settings (adaptive by default)
 - **Low-quota alerts**: the tray icon turns red and a system notification fires (naming the account) when any account's window drops below the threshold (default 20%, configurable); failed fetches never trigger a false alert
 - **Works offline**: last successful result is cached locally and shown without errors when the network is down
@@ -119,7 +124,7 @@ No. Kimi Code keys (kimi.com/code/console) start with `sk-kimi-`; the open platf
 
 **What are the Andante / Moderato / Allegretto / Allegro tiers?**
 
-Kimi's official membership tier names (musical tempos, slowest to fastest = lowest to highest). Shown as returned by the API.
+These names belong to legacy Kimi plans. New plans include Go, Plus, Pro and Max. The app prefers the official subscription title and falls back to recognized legacy tiers. See [Kimi Code membership benefits](https://www.kimi.com/en/help/kimi-code/benefits).
 
 **What is Booster?**
 

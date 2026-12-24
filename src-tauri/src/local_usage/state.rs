@@ -49,7 +49,7 @@ use super::UsageAggregator;
 /// v13 rebooks ZCode rows when identity metadata arrives after their usage.
 /// v14 tracks stable ZCode row IDs and preserves account history on revisions.
 /// 16 imports surviving source records into the independent history database.
-pub(super) const STATE_VERSION: u32 = 17;
+pub(super) const STATE_VERSION: u32 = 19;
 
 /// 日志格式（文件游标所属的解析通道）。内容认领（见 tail.rs / local_usage.rs 的
 /// adopt_cursors）只在同格式之间进行：Kimi wire 与 Codex rollout 头部相同也不互认

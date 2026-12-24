@@ -71,6 +71,15 @@ beforeEach(async () => {
 });
 
 describe("数据来源与健康状态卡", () => {
+  it("shows ZCode attribution counts and diagnostics in data health", async () => {
+    await renderOpen({ ...dataHealthFixture.covered, zcode: {
+      available: true, bindings: [], assigned_calls: 15, assigned_tokens: 500,
+      unassigned_calls: 2, unassigned_tokens: 40, undo: null,
+    } });
+    expect(screen.getByText(t("zcode.assigned", { calls: "15", tokens: "500" }))).toBeTruthy();
+    expect(screen.getByText(t("zcode.unassigned", { calls: "2", tokens: "40" }))).toBeTruthy();
+    expect(screen.getByText(t("zcode.reason"))).toBeTruthy();
+  });
   it("折叠时不读取；展开后经 get_data_health 取数并订阅三类事件；收起时退订", async () => {
     routeInvoke({ get_data_health: () => dataHealthFixture.covered });
     const events = fakeEvents();

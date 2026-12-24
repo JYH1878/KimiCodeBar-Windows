@@ -1,24 +1,27 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { pageDesiredHeight } from "./panelHeight";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { useTranslation } from "react-i18next";
-import type { TFunction } from "i18next";
 import "./styles.css";
 import i18n, { resolveLang } from "./i18n";
 import { useTheme } from "./theme";
-import type { AccountPanel, HistoryPoint, LocalUsageStats, PanelState, QuotaDetail, UpdateInfo } from "./types";
+import type { AccountPanel, HistoryPoint, PanelState, QuotaDetail, UpdateInfo } from "./types";
 import { convertFileSrc } from "@tauri-apps/api/core";
-import { BACKGROUND_PRESETS, checkUpdate, getLocalUsage, getPanelState, getSettings, getUsageHistory, isTauri, refreshNow, openSettings, openExternalUrl, onLocalUsageUpdated, onQuotaUpdated, onSettingsChanged, onUpdateInfo, setPanelContentHeight, setPanelGlass } from "./ipc";
+import { BACKGROUND_PRESETS, checkUpdate, getLocalUsage, getLocalUsagePreview, getPanelState, getSettings, reorderAccounts, getUsageHistory, isTauri, refreshNow, openSettings, openExternalUrl, onLocalUsageUpdated, onQuotaUpdated, onSettingsChanged, onUpdateInfo, setPanelContentHeight, setPanelGlass } from "./ipc";
 import { UsageCard, resetTimeText } from "./components/UsageCard";
 import { HeroPair } from "./components/HeroPair";
 import { MonthlyCard } from "./components/MonthlyCard";
 import { TrendCard } from "./components/TrendCard";
-import { LocalUsageCard, localTokensText } from "./components/LocalUsageCard";
+import { LocalUsageCard, type PanelUsage } from "./components/LocalUsageCard";
 import { MembershipCard } from "./components/MembershipCard";
 import { BoosterCard } from "./components/BoosterCard";
 import { ErrorBanner } from "./components/ErrorBanner";
 import { EmptyState } from "./components/EmptyState";
 import { DeepSeekBalanceCard, formatMoney, validCnyAmount } from "./components/DeepSeekBalanceCard";
 import { Tuanzi } from "./components/Tuanzi";
+import { RecentUsage } from "./components/RecentUsage";
+import { QuotaOverview } from "./components/QuotaAssistant";
+import { accountWindows, overviewWindows, validEstimates } from "./quotaAdvice";
 
 /** epoch 秒 → 本地时间 HH:mm:ss */
 function formatFetchedAt(epochSec: number): string {
@@ -61,21 +64,6 @@ function usePrefersReducedMotion(): boolean {
   return reduced;
 }
 
-/** 面板 chrome 高度：上下 padding 18 + 两条 flex gap 20 - 底栏 margin-top 2（styles.css .panel/.footer） */
-const PANEL_CHROME_PX = 36;
-
-/** 由某页 .page-body 实测高算目标窗口逻辑高（内容 + 翻页圆点 + 底栏 + chrome）。
- *  用 getBoundingClientRect 取小数值、向上取整后 +5 逻辑像素兜底：
- *  逻辑高 × DPI 缩放比存在半像素舍入竞争（614.3 × 1.75 = 1075.5 物理像素，向下舍入
- *  会让 .page 冒出亚像素溢出滚动条），+5 逻辑像素（肉眼不可见）保证恒不溢出 */
-function pageDesiredHeight(pageBody: HTMLElement): number {
-  const dots = document.querySelector(".pager-dots");
-  const footer = document.querySelector(".footer");
-  const dotsH = dots instanceof HTMLElement ? dots.getBoundingClientRect().height : 0;
-  const footerH = footer instanceof HTMLElement ? footer.getBoundingClientRect().height : 0;
-  return Math.ceil(pageBody.getBoundingClientRect().height + dotsH + footerH + PANEL_CHROME_PX) + 5;
-}
-
 /** 内容高度自适应：观测当前页的 .page-body，内容/页码变化时把目标窗口高（内容+圆点+底栏+chrome）
  *  推给后端；后端据此重算窗口尺寸并重定位（隐藏时记忆，show 时校准）。
  *  切页期高度冻结（issue #48 第二轮，B 招）：切页起步时已按「两页取大」瞬时预长
@@ -108,6 +96,7 @@ function usePanelContentHeight(
     // final=false：常规测高（冻结期/压矮挂到沉降时刻）；final=true：沉降终审（立即发，不再挂起）
     const measure = (final = false) => {
       const desired = pageDesiredHeight(pageBody);
+      if (desired === null) return;
       // 实测高记忆：B 招「两页取大」预长与 C 招闲时预热共用（每次测到都刷新，内容变高记忆跟随）
       pageHeightsRef.current.set(page, desired);
       const cur = window.innerHeight;
@@ -142,24 +131,32 @@ function usePanelContentHeight(
         } else {
           settleCbsRef.current = [() => measure(true)];
         }
+      } else if (page === 0) {
+        // A rapid tab reversal can reach the previous size before the first shrink frame.
+        setPanelContentHeight(desired, false);
       }
     };
     // rAF 合并同一帧内的多次布局变化；后端另有 2px 阈值防抖
-    const ro = new ResizeObserver(() => {
+    const schedule = () => {
       cancelAnimationFrame(raf);
       raf = requestAnimationFrame(() => measure());
-    });
+    };
+    const ro = new ResizeObserver(schedule);
     ro.observe(pageBody);
+    // A final empty/error state may be exactly as tall as the loading label.
+    const tabs = page === 0 ? new MutationObserver(schedule) : null;
+    tabs?.observe(pageBody, { childList: true });
     return () => {
       cancelAnimationFrame(raf);
       window.clearTimeout(recheckTimer);
+      tabs?.disconnect();
       ro.disconnect();
     };
   }, [page, ready, settleCbsRef, freezeRef, pageHeightsRef, rafRef, settleGuardRef]);
 }
 
 /** 单账号页：页头账号名 + 该账号的卡片组（复用现有卡片，数据全部按账号取）。
- *  极简模式只保留页头 / 错误横幅 / 7天·5小时额度条（未配置凭证引导照常） */
+ *  极简模式只保留页头、提示和当前套餐的额度。 */
 function AccountPage({
   panel,
   history,
@@ -168,13 +165,19 @@ function AccountPage({
   active,
   onRetry,
   onOpenSettings,
+  analysis, now, freshness, threshold, loading,
 }: {
+  loading: boolean;
+  analysis: boolean;
+  now: number;
+  freshness: number;
+  threshold: number;
   panel: AccountPanel;
   /** 该账号的历史采样点；null = 尚未加载 */
   history: HistoryPoint[] | null;
   /** 该账号的本地 token 统计（按 CLI 凭证归属）；null = 尚未加载 */
-  localUsage: LocalUsageStats | null;
-  /** 极简模式：隐藏月度/趋势/本地统计/会员/Booster 等卡片 */
+  localUsage: PanelUsage | null | undefined;
+  /** 极简模式隐藏趋势、本地统计、会员和钱包 */
   minimal: boolean;
   /** 是否当前页：非当前页跳过渲染（content-visibility，styles.css .page.active） */
   active: boolean;
@@ -187,6 +190,14 @@ function AccountPage({
   // GLM 页复用 Kimi 额度卡（额度本就映射进 KimiQuota 契约），跳过月度/总额/Booster 卡（本地统计卡照常显示）
   const isGlm = panel.account.provider === "glm";
   const balance = panel.deepseek_balance ?? null;
+  const { five, weekly, monthly } = accountWindows(panel);
+  const hasReading = Boolean(five || weekly || monthly || quota?.total);
+  const monthFresh = !!panel.monthly_live && (panel.monthly_from_quota || !panel.monthly_error)
+    && panel.monthly_sampled_at != null && panel.monthly_sampled_at <= now
+    && now - panel.monthly_sampled_at <= freshness;
+  const estimates = analysis ? validEstimates(panel, now, freshness) : undefined;
+  const statusClock = panel.error === null && panel.fetched_at !== null && panel.fetched_at <= now
+    && now - panel.fetched_at <= freshness ? now : undefined;
 
   return (
     <section className={`page${active ? " active" : ""}`}>
@@ -202,7 +213,7 @@ function AccountPage({
         <EmptyState onOpenSettings={onOpenSettings} />
       ) : isDeepSeek ? (
         /* DeepSeek 页：余额卡 + 不可用横幅 + 错误横幅（极简模式照旧这一张卡） */
-        balance === null && panel.error === null ? (
+        balance === null && panel.error === null && loading ? (
           /* 有凭证但还没有任何数据（首刷进行中）：页内加载动画 */
           <div className="page-loading">
             <div className="spinner" />
@@ -224,7 +235,7 @@ function AccountPage({
             {!minimal && <LocalUsageCard stats={localUsage} history={history} />}
           </>
         )
-      ) : quota === null && panel.error === null ? (
+      ) : !hasReading && panel.error === null && loading ? (
         /* 有凭证但还没有任何数据（首刷进行中）：页内加载动画 */
         <div className="page-loading">
           <div className="spinner" />
@@ -233,23 +244,24 @@ function AccountPage({
       ) : (
         <>
           {panel.error !== null && <ErrorBanner error={panel.error} onRetry={onRetry} />}
-          {/* Hero 双联卡：7 天 / 5 小时并置（极简模式下同样只保留这一组） */}
-          <HeroPair weekly={quota?.weekly} fiveHour={quota?.five_hour} />
-          {/* 以下卡片极简模式全部隐藏：月度总量 / 趋势 / 本地统计 / 总额 / 会员 / Booster。
-              GLM 页只有趋势 / 本地统计 / 会员档位（无月度/总额/Booster 接口） */}
+          {!hasReading && !panel.error && <p className="muted-text">{t("assistant.noReading")}</p>}
+          <HeroPair weekly={weekly} fiveHour={five} now={statusClock} estimates={estimates}
+            trust={panel.glm_window_trust} threshold={threshold} />
+          {monthly && <MonthlyCard monthly={monthly} threshold={threshold} cached={!monthFresh}
+            now={monthFresh ? now : undefined} estimate={estimates?.find((entry) => entry.kind === "monthly")} />}
+          {(panel.monthly_conflict || five?.conflicting) && <p className="monthly-error">{t("assistant.conflict")}</p>}
+          {!isGlm && panel.monthly_error && <p className="monthly-error">{panel.monthly_error}</p>}
           {!minimal && (
             <>
-              {/* 月度总量（网页 token，仅 Kimi 账号）：monthly 与 monthly_error 都为空时整卡不渲染 */}
-              {!isGlm && panel.monthly && <MonthlyCard monthly={panel.monthly} />}
-              {!isGlm && panel.monthly_error && <p className="monthly-error">{panel.monthly_error}</p>}
               {/* 用量趋势（该账号的本地历史采样，纯事实不预测；GLM 同样写采样） */}
-              <TrendCard points={history} />
+              <TrendCard points={history} weekly={!!weekly} monthly={!!monthly} />
               {/* 本地 Token 消耗（扫描 wire.jsonl 按 CLI 凭证归属）：各 provider 账号同显；
-                  未扫描过（last_scan_at 为空）时整卡不渲染；history 供「今日已用占周配额」行 */}
-              <LocalUsageCard stats={localUsage} history={history} />
+                  扫描期间优先显示账本预览；history 供「今日已用占周配额」行 */}
+              <LocalUsageCard stats={localUsage} history={weekly ? history : null} />
               {!isGlm && quota?.total && (
                 <UsageCard
                   title={t("panel.totalQuota")}
+                  threshold={threshold}
                   // 总额卡复用 UsageCard：拼一个无重置时间的 QuotaDetail（used 由 limit-remaining 推算）
                   detail={{
                     used: quota.total.limit - quota.total.remaining,
@@ -281,48 +293,30 @@ type OvDotState = "ok" | "low" | "cached" | "none";
 function ovDotState(panel: AccountPanel): OvDotState {
   if (!panel.credential) return "none";
   const hasData =
-    panel.account.provider === "deepseek" ? (panel.deepseek_balance ?? null) !== null : panel.quota !== null;
+    panel.account.provider === "deepseek" ? (panel.deepseek_balance ?? null) !== null : overviewWindows(panel).length > 0;
   if (!hasData) return "none";
-  if (panel.error !== null) return "cached";
+  if (panel.error !== null || (panel.monthly && !panel.monthly_live && !panel.low_warning)) return "cached";
   return panel.low_warning ? "low" : "ok";
 }
 
-/** 消耗视图行体：今日大号等宽 token 数 + 昨日小字；未拉取显示占位、从未扫描显示暂无数据 */
-function ovBurnBody(t: TFunction, stats: LocalUsageStats | null): React.ReactNode {
-  if (stats === null) return <p className="ov-hint">…</p>;
-  if (stats.last_scan_at === null) return <p className="ov-hint">{t("panel.noData")}</p>;
-  return (
-    <div className="ov-burn">
-      <span className="ov-burn-today">{localTokensText(stats.today_tokens, stats.measured, stats.ambiguous_pairing)}</span>
-      <span className="ov-burn-label">{t("localUsage.today")}</span>
-      <span className="ov-burn-yesterday">
-        {t("localUsage.yesterday", { tokens: localTokensText(stats.yesterday_tokens, stats.measured, stats.ambiguous_pairing) })}
-      </span>
-    </div>
-  );
-}
-
 /** 总额度监控行（正常模式）：状态灯 + 名称 + 提供商分色徽章 +
- *  额度视图（Kimi/GLM 双窗口「标签+重置+剩%」行 + 迷你条；DeepSeek 余额）/ 消耗视图（今日 token）。
+ *  额度视图按有效窗口显示重置时间和剩余量，DeepSeek 显示余额。
  *  点击跳该账号详情页。 */
 function OverviewRow({
   panel,
-  seg,
-  stats,
+  loading,
   onOpen,
 }: {
   panel: AccountPanel;
-  seg: "quota" | "burn";
-  /** 该账号的本地 token 统计（消耗视图用）；null = 尚未加载 */
-  stats: LocalUsageStats | null;
+  loading: boolean;
   onOpen: () => void;
 }) {
   const { t } = useTranslation();
   const isDeepSeek = panel.account.provider === "deepseek";
-  const quota = panel.quota;
+  const windows = overviewWindows(panel);
   const balance = panel.deepseek_balance ?? null;
   // 有无缓存数据（quota / deepseek_balance），决定「加载中 / 失败 / 数据」三分支
-  const hasData = isDeepSeek ? balance !== null : quota !== null;
+  const hasData = isDeepSeek ? balance !== null : windows.length > 0;
   const dot = ovDotState(panel);
   const dotTitle =
     dot === "low" ? t("overview.dotLow")
@@ -332,11 +326,8 @@ function OverviewRow({
   let body: React.ReactNode;
   if (!panel.credential) {
     body = <p className="ov-hint">{t("empty.noCredential")}</p>;
-  } else if (seg === "burn") {
-    // 消耗视图只看本地统计（不依赖 API，配额刷新失败不影响这里）
-    body = ovBurnBody(t, stats);
   } else if (!hasData && panel.error === null) {
-    body = <p className="ov-hint">{t("panel.loading")}</p>;
+    body = <p className="ov-hint">{t(loading ? "panel.loading" : "panel.noData")}</p>;
   } else if (!hasData) {
     // 无缓存又拉取失败：只显示失败提示（完整错误，小字红）
     body = <p className="ov-error">{panel.error}</p>;
@@ -351,18 +342,15 @@ function OverviewRow({
         </span>
       </div>
     );
-  } else if (quota !== null) {
-    // 各额度窗口独占一行，进度条以已用量填充。
-    const windows: Array<{ label: string; detail: QuotaDetail }> = [];
-    if (quota.five_hour) windows.push({ label: t("overview.fiveHour"), detail: quota.five_hour });
-    if (quota.weekly) windows.push({ label: t("overview.weekly"), detail: quota.weekly });
+  } else if (windows.length) {
     body = (
       <div className="ov-windows">
-        {windows.map(({ label, detail }) => {
-          const pctRemaining = Math.min(100, Math.max(0, detail.percent_remaining));
+        {windows.map(({ key, remaining, reset: resetAt, cached }) => {
+          const label = t(key);
+          const pctRemaining = Math.min(100, Math.max(0, remaining));
           const roundedRemaining = Math.round(pctRemaining);
           const roundedUsed = 100 - roundedRemaining;
-          const reset = resetTimeText(detail.reset_time);
+          const reset = cached ? t("assistant.cached") : resetAt ? resetTimeText(resetAt) : "";
           const used = t("overview.usedPct", { pct: roundedUsed });
           return (
             <div key={label} className="ov-window">
@@ -394,30 +382,28 @@ function OverviewRow({
       </span>
       {body}
       {/* 有缓存数据但本次刷新失败：数据照显示，用琥珀色明确区分于正常与低额。 */}
-      {seg === "quota" && hasData && panel.error !== null && (
+      {hasData && panel.error !== null && (
         <p className="ov-cache" role="status">{t("overview.refreshFailed")}</p>
       )}
     </button>
   );
 }
 
-/** 极简模式总览小卡（两列网格一员）：状态灯 + 名称 + 一行关键数字（额度=双窗口剩余 / 消耗=今日 token / DeepSeek=余额） */
+/** 极简模式的总览卡只列出适用额度或余额。 */
 function OverviewMiniCard({
   panel,
-  seg,
-  stats,
+  loading,
   onOpen,
 }: {
   panel: AccountPanel;
-  seg: "quota" | "burn";
-  stats: LocalUsageStats | null;
+  loading: boolean;
   onOpen: () => void;
 }) {
   const { t } = useTranslation();
   const isDeepSeek = panel.account.provider === "deepseek";
-  const quota = panel.quota;
+  const windows = overviewWindows(panel);
   const balance = panel.deepseek_balance ?? null;
-  const hasData = isDeepSeek ? balance !== null : quota !== null;
+  const hasData = isDeepSeek ? balance !== null : windows.length > 0;
   const dot = ovDotState(panel);
   const dotTitle =
     dot === "low" ? t("overview.dotLow")
@@ -427,46 +413,22 @@ function OverviewMiniCard({
   let body: React.ReactNode;
   if (!panel.credential) {
     body = <p className="ov-hint">{t("empty.noCredential")}</p>;
-  } else if (seg === "burn") {
-    body =
-      stats === null || stats.last_scan_at === null ? (
-        ovBurnBody(t, stats)
-      ) : (
-        <div className="ov-mini-nums">
-          <span>
-            {localTokensText(stats.today_tokens, stats.measured, stats.ambiguous_pairing)} {t("localUsage.today")}
-          </span>
-          <span className="ov-mini-sub">
-            {t("localUsage.yesterday", { tokens: localTokensText(stats.yesterday_tokens, stats.measured, stats.ambiguous_pairing) })}
-          </span>
-        </div>
-      );
   } else if (!hasData && panel.error === null) {
-    body = <p className="ov-hint">{t("panel.loading")}</p>;
+    body = <p className="ov-hint">{t(loading ? "panel.loading" : "panel.noData")}</p>;
   } else if (!hasData) {
     body = <p className="ov-error">{panel.error}</p>;
   } else if (isDeepSeek && balance !== null) {
     const amount = validCnyAmount(balance);
     body = <p className="ov-mini-money">{amount === null ? t("deepseek.cnyUnknown") : formatMoney("CNY", amount)}</p>;
-  } else if (quota !== null) {
-    // 极简小卡显示剩余百分比（不显示具体额度，跨 provider 口径一致可比）；
-    // 标签定宽，「剩 XX%」上下行左缘对齐
-    const leftPct = (d: QuotaDetail) => Math.round(Math.min(100, Math.max(0, d.percent_remaining)));
+  } else if (windows.length) {
     body = (
       <div className="ov-mini-nums">
-        {quota.five_hour && (
-          <span className="ov-mini-line">
-            <span className="ov-mini-label">{t("overview.fiveHour")}</span>
-            <span className="ov-mini-val">{t("overview.leftPct", { pct: leftPct(quota.five_hour) })}</span>
-          </span>
-        )}
-        {quota.weekly && (
-          <span className="ov-mini-line">
-            <span className="ov-mini-label">{t("overview.weekly")}</span>
-            <span className="ov-mini-val">{t("overview.leftPct", { pct: leftPct(quota.weekly) })}</span>
-          </span>
-        )}
-        {!quota.five_hour && !quota.weekly && <span>{t("panel.noData")}</span>}
+        {windows.map(({key, remaining, cached}) => <span className="ov-mini-line" key={key}>
+          <span className="ov-mini-label">{t(key)}</span>
+          <span className="ov-mini-val">{cached ? t("assistant.cached") : t("overview.leftPct", {
+            pct: Math.round(Math.min(100, Math.max(0, remaining))),
+          })}</span>
+        </span>)}
       </div>
     );
   } else {
@@ -478,6 +440,9 @@ function OverviewMiniCard({
       <span className="ov-row-head">
         <span className={`ov-dot ${dot}`} title={dotTitle} aria-label={dotTitle} />
         <span className="ov-name">{panel.account.name}</span>
+        <span className={`badge provider-badge pb-${panel.account.provider}`}>
+          {isDeepSeek ? "DeepSeek" : panel.account.provider === "glm" ? "GLM" : "Kimi"}
+        </span>
       </span>
       {body}
     </button>
@@ -487,44 +452,40 @@ function OverviewMiniCard({
 /** 总览页（第一页）：页头「总览 + 额度/消耗分段」，正常模式为监控行列表、极简模式为两列小卡网格；
  *  点行/卡跳对应账号详情页 */
 function OverviewPage({
+  loading,
   accounts,
   minimal,
   active,
   onOpen,
-  localUsage,
-  onBurnVisible,
+  onOrder,
+  now,
 }: {
+  loading: boolean;
+  onOrder: (original: string[], order: string[]) => Promise<void>;
   accounts: AccountPanel[];
   minimal: boolean;
   /** 是否当前页：非当前页跳过渲染（content-visibility，styles.css .page.active） */
   active: boolean;
-  /** 打开第 i 个账号的详情页（调用方 goTo(i+1)） */
-  onOpen: (index: number) => void;
-  /** 各账号本地 token 统计（按账号 id 索引，消耗视图用）；未加载的账号缺 key */
-  localUsage: Record<string, LocalUsageStats>;
-  /** 首次切到消耗视图时触发（调用方补拉全部账号的本地统计） */
-  onBurnVisible: () => void;
+  onOpen: (id: string) => void;
+  now: number;
 }) {
   const { t } = useTranslation();
   // 分段状态驻留内存：面板隐藏再打开保持上次选择，重启回「额度」
-  const [seg, setSeg] = useState<"quota" | "burn">("quota");
-  const switchSeg = (next: "quota" | "burn") => {
-    if (next === seg) return;
-    setSeg(next);
-    if (next === "burn") onBurnVisible();
-  };
+  const [seg, setSeg] = useState<"quota" | "burn" | "tools">("quota");
+  const overview = useRef<HTMLElement>(null);
+  useLayoutEffect(() => {
+    if (overview.current) overview.current.scrollTop = 0;
+  }, [seg]);
   return (
-    <section className={`page${active ? " active" : ""}`}>
-      {/* page-body：内容流容器（fit-content 供窗口自适应测高） */}
-      <div className="page-body">
+    <section ref={overview} className={`page${active ? " active" : ""}`}>
+      <div className="page-body overview-body">
       <header className="ov-head">
-        <span className="ov-title">{t("overview.title")}</span>
         <div className="seg" role="group" aria-label={t("overview.title")}>
           <button
             type="button"
             className={`seg-item${seg === "quota" ? " active" : ""}`}
             aria-pressed={seg === "quota"}
-            onClick={() => switchSeg("quota")}
+            onClick={() => setSeg("quota")}
           >
             {t("overview.segQuota")}
           </button>
@@ -532,35 +493,24 @@ function OverviewPage({
             type="button"
             className={`seg-item${seg === "burn" ? " active" : ""}`}
             aria-pressed={seg === "burn"}
-            onClick={() => switchSeg("burn")}
+            onClick={() => setSeg("burn")}
           >
             {t("overview.segBurn")}
           </button>
+          <button type="button" className={`seg-item${seg === "tools" ? " active" : ""}`}
+            aria-pressed={seg === "tools"} onClick={() => setSeg("tools")}>{t("overview.segTools")}</button>
         </div>
       </header>
-      {minimal ? (
-        <div className="ov-grid">
-          {accounts.map((a, i) => (
-            <OverviewMiniCard
-              key={a.account.id}
-              panel={a}
-              seg={seg}
-              stats={localUsage[a.account.id] ?? null}
-              onOpen={() => onOpen(i)}
-            />
-          ))}
-        </div>
-      ) : (
-        accounts.map((a, i) => (
-          <OverviewRow
-            key={a.account.id}
-            panel={a}
-            seg={seg}
-            stats={localUsage[a.account.id] ?? null}
-            onOpen={() => onOpen(i)}
-          />
-        ))
-      )}
+      {seg === "quota" ? <QuotaOverview
+        accounts={accounts} minimal={minimal} sortable onOpen={onOpen} onOrder={onOrder}
+        renderAccount={(panel, open) => minimal ? (
+          <OverviewMiniCard panel={panel} loading={loading} onOpen={open} />
+        ) : (
+          <OverviewRow panel={panel} loading={loading} onOpen={open} />
+        )}
+      /> : active && <RecentUsage mode={seg} accounts={accounts} onOpen={onOpen}
+        day={new Date(now * 1000).toDateString()} />}
+      {seg === "quota" && accounts.length === 0 && <EmptyState onOpenSettings={() => void openSettings("account-add")} />}
       </div>
     </section>
   );
@@ -578,7 +528,8 @@ function PanelApp() {
   // 各账号的历史采样点（趋势卡用，按账号 id 索引）；未加载的账号缺 key
   const [historyMap, setHistoryMap] = useState<Record<string, HistoryPoint[]>>({});
   // 各账号的本地 token 消耗统计（本地统计卡用，按账号 id 索引）；未加载的账号缺 key
-  const [localUsageMap, setLocalUsageMap] = useState<Record<string, LocalUsageStats>>({});
+  const [localUsageMap, setLocalUsageMap] = useState<Record<string, PanelUsage | undefined>>({});
+  const usageRequests = useRef(new Map<string, Promise<void>>());
   // 预设背景 id（纯 CSS 渐变 class）；null = 未选预设
   const [bgPreset, setBgPreset] = useState<string | null>(null);
   const [glassReady, setGlassReady] = useState(false);
@@ -610,8 +561,9 @@ function PanelApp() {
       observer.disconnect();
     };
   }, [glassSelected]);
-  // 极简模式（settings-changed 即时切换）：只显示 7 天 / 5 小时额度条
+  // 极简模式随设置即时切换，保留适用的额度窗口。
   const [minimal, setMinimal] = useState(false);
+  const [assistant, setAssistant] = useState({ analysis: true, freshness: 360, threshold: 20 });
   // 自定义背景图（kimibg:// 协议 URL）；null = 无图
   const [bgImage, setBgImage] = useState<string | null>(null);
   // 当前已加载背景（预设 + 文件名）：settings-changed 时按它判断要不要换（防每次保存都重拉图片）
@@ -684,7 +636,7 @@ function PanelApp() {
   // 内容高度自适应：当前页内容驱动窗口高度（翻页/数据到达/极简切换都会重测）
   usePanelContentHeight(
     page,
-    state !== null && accounts.length > 0,
+    state !== null,
     settleCbsRef,
     freezeRef,
     pageHeightsRef,
@@ -832,7 +784,12 @@ function PanelApp() {
   const onWheel = useCallback(
     (e: React.WheelEvent) => {
       if (pageCountRef.current <= 1) return;
-      const d = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
+      const horizontal = Math.abs(e.deltaX) > Math.abs(e.deltaY);
+    const currentPage = trackRef.current?.children[pageRef.current];
+    if (!horizontal && currentPage instanceof HTMLElement && currentPage.scrollHeight > currentPage.clientHeight + 1) {
+      return;
+    }
+    const d = horizontal ? e.deltaX : e.deltaY;
       const now = performance.now();
       const w = wheelAccumRef.current;
       if (now - w.lastT > 200) w.accum = 0;
@@ -952,6 +909,11 @@ function PanelApp() {
       void i18n.changeLanguage(resolveLang(s.language));
       syncBackground(s.background_preset, s.background_image);
       setMinimal(s.minimal_mode);
+      setAssistant({
+        analysis: s.quota_assistant?.analysis ?? true,
+        freshness: s.refresh_interval_min * 60 + 60,
+        threshold: s.warn_threshold_pct,
+      });
     };
     getSettings()
       .then((s) => {
@@ -978,18 +940,25 @@ function PanelApp() {
   }, []);
 
   /** 拉取某账号的本地 token 统计（失败静默，保留旧数据）；返回 Promise 供首屏预热等待齐套 */
-  const fetchLocalUsage = useCallback((accountId: string): Promise<void> => {
-    return getLocalUsage(accountId)
-      .then((u) => setLocalUsageMap((m) => ({ ...m, [accountId]: u })))
-      .catch(() => {});
+  const fetchLocalUsage = useCallback((accountId: string, force = false): Promise<void> => {
+    const pending = usageRequests.current;
+    const existing = pending.get(accountId);
+    if (existing && !force) return existing;
+    const request = getLocalUsage(accountId)
+      .then((u) => {
+        if (pending.get(accountId) === request) setLocalUsageMap((m) => ({ ...m, [accountId]: u }));
+      })
+      .catch(() => {
+        if (pending.get(accountId) === request) {
+          setLocalUsageMap((m) => m[accountId] && !m[accountId]?.preview ? m : { ...m, [accountId]: undefined });
+        }
+      })
+      .finally(() => {
+        if (pending.get(accountId) === request) pending.delete(accountId);
+      });
+    pending.set(accountId, request);
+    return request;
   }, []);
-
-  /** 总览切到消耗视图：补拉全部账号的本地统计（只拉没拉过的；后端扫描有节流，重复调便宜） */
-  const fetchAllLocalUsage = useCallback(() => {
-    accounts.forEach((a) => {
-      if (localUsageMap[a.account.id] === undefined) fetchLocalUsage(a.account.id);
-    });
-  }, [accounts, localUsageMap, fetchLocalUsage]);
 
   /** 刷新链路（quota-updated / 手动刷新）专用：重拉全部账号的趋势与本地统计。
    *  不带「已拉过就跳过」守卫——那是首屏预热/翻页的一次性守卫，刷新后历史采样会
@@ -1003,6 +972,31 @@ function PanelApp() {
   }, [fetchHistory, fetchLocalUsage]);
 
   // 最新账号列表的引用：事件回调在挂载时注册一次，回调里按它补拉
+  const previousAccounts = useRef(accounts);
+  useLayoutEffect(() => {
+    const previous = previousAccounts.current;
+    previousAccounts.current = accounts;
+    if (previous.every((item, index) => item.account.id === accounts[index]?.account.id)
+      && previous.length === accounts.length) return;
+    pageHeightsRef.current.clear();
+    const currentId = previous[pageRef.current - 1]?.account.id;
+    if (currentId) {
+      const index = accounts.findIndex((item) => item.account.id === currentId);
+      const next = index + 1;
+      if (next !== pageRef.current) {
+        if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
+        rafRef.current = null;
+        freezeRef.current = false;
+        settleCbsRef.current = [];
+        velRef.current = 0;
+        targetRef.current = next * pageWidth();
+        applyPos(targetRef.current);
+        setTrackSliding(false);
+        setPage(next);
+      }
+    }
+  }, [accounts, applyPos, pageWidth, setTrackSliding]);
+
   const accountsRef = useRef<AccountPanel[]>([]);
   useEffect(() => {
     accountsRef.current = accounts;
@@ -1058,7 +1052,8 @@ function PanelApp() {
             if (!cancelled && el.isConnected) {
               const body = el.querySelector(".page-body");
               if (body instanceof HTMLElement) {
-                pageHeightsRef.current.set(next, pageDesiredHeight(body));
+                const height = pageDesiredHeight(body);
+                if (height !== null) pageHeightsRef.current.set(next, height);
               }
               el.classList.remove("preheat");
             }
@@ -1106,6 +1101,12 @@ function PanelApp() {
       .then((s) => {
         if (!alive) return;
         setState(s);
+        // 预览只填空位，迟到时不能覆盖已经完成的扫描。
+        void getLocalUsagePreview(s.accounts.map((a) => a.account.id)).then((rows) => {
+          if (!alive || !Object.keys(rows).length) return;
+          const preview = Object.fromEntries(Object.entries(rows).map(([id, row]) => [id, { ...row, preview: true }]));
+          setLocalUsageMap((current) => ({ ...preview, ...current }));
+        }).catch(() => {});
         // C 招：首屏状态到达后闲时预热全部离屏页（含数据预取，一次性）
         cancelPreheat = preheatPages(s.accounts);
         // 有任一账号已配置凭证则紧接着后台刷新一次最新数据
@@ -1128,7 +1129,7 @@ function PanelApp() {
     // v1.13.0 起刷新结果不再等本地扫描：扫描在刷新广播之后才完成时，后端补发
     // local-usage-updated，这里只重拉全部账号的本地统计（配额与历史不动）
     const unlistenLocal = onLocalUsageUpdated(() => {
-      accountsRef.current.forEach((a) => void fetchLocalUsage(a.account.id));
+      accountsRef.current.forEach((a) => void fetchLocalUsage(a.account.id, true));
     });
     // 与首屏状态并行检查一次更新；失败（含 error 字段）静默，不打扰用户
     checkUpdate()
@@ -1164,7 +1165,7 @@ function PanelApp() {
   // 翻页后按需补拉该账号的本地 token 统计（还没拉过的话）；页码 0 是总览页没有当前账号，accounts[-1] 为 undefined 自然跳过
   useEffect(() => {
     const cur = accounts[page - 1];
-    if (cur !== undefined && localUsageMap[cur.account.id] === undefined) {
+    if (cur !== undefined && !(cur.account.id in localUsageMap)) {
       const id = cur.account.id;
       pendingFetchRef.current.add(id); // 在途标记：沉降终审「内容未齐守卫」读它
       void fetchLocalUsage(id).finally(() => pendingFetchRef.current.delete(id));
@@ -1190,15 +1191,6 @@ function PanelApp() {
     );
   }
 
-  // 一个账号都没有（首装未配置 / 全删了）：整页引导去设置页添加账号
-  if (accounts.length === 0) {
-    return (
-      <div className={panelCls} style={bgStyle}>
-        <EmptyState onOpenSettings={() => void openSettings("account-add")} />
-      </div>
-    );
-  }
-
   // 底栏「更新于」：账号页显示该账号时间；总览页（page 0）取所有账号里最新的一个，全空显示「暂无数据」
   const currentFetchedAt =
     page === 0
@@ -1208,6 +1200,7 @@ function PanelApp() {
         )
       : (accounts[Math.min(page - 1, accounts.length - 1)]?.fetched_at ?? null);
   const busy = refreshing || state.loading;
+  const now = Math.floor(Date.now() / 1000);
   // 有新版本且拿到发布页地址时，底栏"更新于"左侧显示更新徽标
   const updateUrl = update?.has_update ? update.release_url : null;
 
@@ -1227,19 +1220,31 @@ function PanelApp() {
             sliding class 由 setTrackSliding 直写（非 React 状态） */}
         <div ref={trackRef} className={`pager-track${reducedMotion ? " rm" : ""}`}>
           <OverviewPage
+            loading={busy}
             accounts={accounts}
             minimal={minimal}
             active={page === 0}
-            onOpen={(i) => goTo(i + 1)}
-            localUsage={localUsageMap}
-            onBurnVisible={fetchAllLocalUsage}
+            onOpen={(id) => {
+              const index = accounts.findIndex((account) => account.account.id === id);
+              if (index >= 0) goTo(index + 1);
+            }}
+            onOrder={async (original, order) => {
+              await reorderAccounts(original, order);
+              setState(await getPanelState());
+            }}
+            now={now}
           />
           {accounts.map((a, i) => (
             <AccountPage
+              loading={busy}
               key={a.account.id}
+              analysis={assistant.analysis}
+              threshold={assistant.threshold}
+              freshness={assistant.freshness}
+              now={now}
               panel={a}
               history={historyMap[a.account.id] ?? null}
-              localUsage={localUsageMap[a.account.id] ?? null}
+              localUsage={a.account.id in localUsageMap ? localUsageMap[a.account.id] : null}
               minimal={minimal}
               active={i + 1 === page}
               onRetry={() => void doRefresh()}

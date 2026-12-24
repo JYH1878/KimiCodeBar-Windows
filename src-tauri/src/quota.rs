@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::kimi::models::{BoosterWalletWire, Money, UsageResponse};
+use crate::kimi::web::MonthlyInfo;
 
 #[derive(Debug, Error)]
 pub enum QuotaError {
@@ -23,6 +24,12 @@ pub enum QuotaError {
 /// 单个时间窗口（7 天 / 5 小时）的用量
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct QuotaDetail {
+    /// A percentage has no provider-reported count or token limit.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ratio_only: bool,
+    /// Do not extrapolate if the provider representations disagree.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub conflicting: bool,
     pub used: f64,
     pub limit: f64,
     pub remaining: f64,
@@ -95,6 +102,11 @@ pub struct BoosterInfo {
 /// 解析后的完整配额
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct KimiQuota {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub business: bool,
+    /// From /usages. Cache separately from web credentials, expose once in the panel/CLI.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_monthly: Option<MonthlyInfo>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub weekly: Option<QuotaDetail>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -107,45 +119,61 @@ pub struct KimiQuota {
     pub booster: Option<BoosterInfo>,
 }
 
-/// 解析 `/coding/v1/usages` 响应 JSON 为领域模型。
-///
-/// 移植 C# `QuotaParser.Parse`：5 小时窗口取 `limits[]` 中 `window.duration == 300`
-/// 的项，顶层 `usage` 是 7 天窗口；与 C# 的差异：
-/// - 百分比统一为**剩余语义**（remaining / limit * 100，Mac 版是已用%）；
-/// - 各段缺失时对应字段为 `None`（C# 是零值对象）；
-/// - JSON 非法时返回 `QuotaError::Parse`（C# 返回空结构）。
+/// 解析 /coding/v1/usages。只按当前套餐生效的窗口组装，保留旧版 5 小时明细。
 pub fn parse_usage(json: &str) -> Result<KimiQuota, QuotaError> {
     let resp: UsageResponse =
         serde_json::from_str(json).map_err(|e| QuotaError::Parse(e.to_string()))?;
-
-    // 7 天窗口：顶层 usage 段
-    let weekly = resp.usage.as_ref().and_then(|u| {
-        make_detail(
-            u.limit.as_deref(),
-            u.used.as_deref(),
-            u.remaining.as_deref(),
-            u.reset_time.as_deref(),
-        )
-    });
-
-    // 5 小时窗口：limits[] 中 window.duration == 300 的项；
-    // 项存在即产出（detail 缺失按零值明细，与 C# 一致），项不存在为 None
-    let five_hour = resp
-        .limits
+    let business = resp
+        .user
         .as_ref()
-        .and_then(|ls| {
-            ls.iter()
-                .find(|l| l.window.as_ref().and_then(|w| w.duration) == Some(300))
+        .and_then(|u| u.business_id.as_deref())
+        .is_some_and(|id| !id.trim().is_empty());
+    // Top-level usage can be a leftover row even when the personal weekly cap is gone.
+    let entry = |key: &str| ratio_window(resp.usages.as_ref()?.get(key)?);
+    let weekly = if business { entry("limit_7d") } else { None };
+    let legacy = resp
+        .limits
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .find(|l| l.window.as_ref().and_then(|w| w.duration) == Some(300))
+        .and_then(|l| l.detail.as_ref())
+        .filter(|d| {
+            parse_num(d.used.as_deref())
+                .or_else(|| parse_num(d.remaining.as_deref()))
+                .is_some_and(|v| v >= 0.0)
         })
-        .and_then(|entry| {
-            let d = entry.detail.as_ref();
+        .and_then(|d| {
             make_detail(
-                d.and_then(|x| x.limit.as_deref()),
-                d.and_then(|x| x.used.as_deref()),
-                d.and_then(|x| x.remaining.as_deref()),
-                d.and_then(|x| x.reset_time.as_deref()),
+                d.limit.as_deref(),
+                d.used.as_deref(),
+                d.remaining.as_deref(),
+                d.reset_time.as_deref(),
             )
         });
+    let five_hour = match (entry("limit_5h"), legacy) {
+        (Some(mut current), Some(old)) => {
+            // Old quantities can be rounded to whole points. Never mix the two clocks.
+            current.conflicting = (current.percent_remaining - old.percent_remaining).abs() > 1.0
+                || matches!((current.reset_time, old.reset_time), (Some(a),Some(b)) if a.timestamp() != b.timestamp());
+            Some(current)
+        }
+        (new, old) => new.or(old),
+    };
+    let usage_monthly = entry("limit_month_total").map(|total| {
+        let code = entry("limit_month_code").filter(|c| {
+            c.used <= total.used
+                && c.reset_time.map(|d| d.timestamp()) == total.reset_time.map(|d| d.timestamp())
+        });
+        let code_pct = code.as_ref().map_or(0.0, |c| c.used);
+        MonthlyInfo {
+            total_pct: total.used,
+            code_pct,
+            kimi_pct: total.used - code_pct,
+            breakdown_unavailable: code.is_none(),
+            reset_time: total.reset_time.map(|d| d.to_rfc3339()),
+        }
+    });
 
     // 总额度：无 resetTime，used 由 remaining 反推（与 C# 一致）；
     // totalQuota:{}（limit/remaining 均缺失）视为无总额度，产出 None
@@ -170,12 +198,45 @@ pub fn parse_usage(json: &str) -> Result<KimiQuota, QuotaError> {
     let booster = resp.booster_wallet.as_ref().map(make_booster);
 
     Ok(KimiQuota {
+        business,
+        usage_monthly,
         weekly,
         five_hour,
         total,
         membership_level,
         booster,
     })
+}
+
+/// 比例窗口使用 0..1 小数。缺失和非法比例不代表零消耗。
+fn ratio_window(value: &serde_json::Value) -> Option<QuotaDetail> {
+    let ratio = value.get("used_ratio")?;
+    let ratio = ratio
+        .as_f64()
+        .or_else(|| ratio.as_str()?.trim().parse::<f64>().ok())?;
+    if !(0.0..=1.0).contains(&ratio) {
+        return None;
+    }
+    let used = crate::kimi::web::ratio_to_pct(ratio);
+    let remaining = 100.0 - used;
+    Some(QuotaDetail {
+        ratio_only: true,
+        used,
+        limit: 100.0,
+        remaining,
+        percent_remaining: remaining,
+        reset_time: parse_reset_time(value.get("reset_time").and_then(|v| v.as_str())),
+        ..Default::default()
+    })
+}
+
+impl KimiQuota {
+    /// Deserializing an old account cache must not bring back a retired personal window.
+    pub fn apply_kimi_plan(&mut self) {
+        if !self.business {
+            self.weekly = None;
+        }
+    }
 }
 
 /// 任一已存在配额项（weekly / five_hour / total）的剩余百分比低于阈值
@@ -193,6 +254,11 @@ pub fn needs_low_warning(quota: &KimiQuota, threshold_pct: f64) -> bool {
             .total
             .as_ref()
             .is_some_and(|t| t.percent_remaining < threshold_pct)
+}
+
+/// 月度接口以已用百分比表示额度。与月度卡片一致，按剩余百分比严格小于阈值判定。
+pub fn monthly_needs_low_warning(used_pct: f64, threshold_pct: f64) -> bool {
+    100.0 - used_pct < threshold_pct
 }
 
 /// DeepSeek 低余额判定（仅在最近一次获取成功的前提下调用，失败账号永不低额）：
@@ -236,6 +302,7 @@ fn make_detail(
         remaining: re,
         reset_time: parse_reset_time(reset_time),
         percent_remaining: pct,
+        ..Default::default()
     })
 }
 

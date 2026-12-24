@@ -45,7 +45,7 @@ export function WebTokenSection({ accountId, configured, onChanged, bare = false
       const info = await setWebToken(accountId, token);
       setInput("");
       setOkMsg(
-        t("webToken.saved", {
+        t(info.breakdown_unavailable ? "webToken.savedTotal" : "webToken.saved", {
           total: info.total_pct.toFixed(1),
           kimi: info.kimi_pct.toFixed(1),
           code: info.code_pct.toFixed(1),

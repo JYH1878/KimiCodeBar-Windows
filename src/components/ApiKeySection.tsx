@@ -8,7 +8,8 @@ const CONSOLE_URL = "https://www.kimi.com/code/console";
 /** DeepSeek 开放平台 API Key 地址 */
 const DEEPSEEK_KEYS_URL = "https://platform.deepseek.com/api_keys";
 /** GLM Coding Plan（智谱开放平台）API Key 地址 */
-const GLM_KEYS_URL = "https://bigmodel.cn/usercenter/proj-mgmt/apikeys";
+const GLM_PERSONAL_KEYS = "https://bigmodel.cn/coding-plan/personal/overview";
+const GLM_TEAM_KEYS = "https://bigmodel.cn/coding-plan?z_plan=team";
 
 /** 眼睛图标：当前为明文，点击隐藏 */
 function EyeIcon() {
@@ -224,7 +225,8 @@ export function ApiKeySection({ accountId, provider = "kimi", status, onChanged,
           type="button"
           className="link"
           onClick={() =>
-            void openExternalUrl(isDeepSeek ? DEEPSEEK_KEYS_URL : isGlm ? GLM_KEYS_URL : CONSOLE_URL)
+            void openExternalUrl(isDeepSeek ? DEEPSEEK_KEYS_URL : isGlm
+              ? (teamOn ? GLM_TEAM_KEYS : GLM_PERSONAL_KEYS) : CONSOLE_URL)
           }
         >
           {isDeepSeek ? t("apiKey.deepseekGetKey") : isGlm ? t("apiKey.glmGetKey") : t("apiKey.getKey")}

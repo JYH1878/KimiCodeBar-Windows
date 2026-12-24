@@ -29,6 +29,10 @@ pub fn purge_account_data(account_id: &str) {
     for path in [
         crate::storage::cache_file_path(account_id),
         crate::history::history_file_path(account_id),
+        crate::quota_assistant::notifications::path(account_id),
+        crate::quota_assistant::notifications::path(account_id).with_extension("json.tmp"),
+        crate::quota_assistant::path(account_id),
+        crate::quota_assistant::path(account_id).with_extension("json.tmp"),
     ] {
         match std::fs::remove_file(&path) {
             Ok(()) => {}

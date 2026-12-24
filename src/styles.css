@@ -411,18 +411,12 @@ body,
   color: var(--muted);
 }
 
-/* 总览页头：左标题 + 右分段选择器（额度/消耗） */
+/* 托盘首页分段选择器 */
 .ov-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
   padding: 0 2px;
-}
-
-.ov-title {
-  font-size: 14px;
-  font-weight: 600;
-  color: var(--text);
 }
 
 /* 分段选择器：浅底轨道胶囊，选中段浮起 */
@@ -836,7 +830,8 @@ body,
 }
 
 /* 剩余低于 20%：整体标红 */
-.usage-card.low .usage-pct {
+.usage-card.low .usage-pct,
+.monthly-card.low .usage-pct {
   color: var(--danger-text);
 }
 
@@ -906,7 +901,7 @@ body,
   font-weight: 500;
 }
 
-/* 剩余低于 20%：数字标红（与 .usage-card.low 同语义同规则） */
+/* 剩余低于设置阈值时数字标红 */
 .hero-card.low .hero-pct {
   color: var(--danger-text);
 }
@@ -942,6 +937,12 @@ body,
 .monthly-progress {
   display: flex;
 }
+
+.monthly-card .usage-head, .monthly-card .usage-foot {
+  flex-wrap: wrap;
+  gap: 2px 8px;
+}
+.monthly-card .usage-pct { white-space: nowrap; }
 
 .monthly-progress .seg-kimi {
   height: 100%;
@@ -2051,3 +2052,155 @@ input[type="range"] {
   gap: 8px;
   margin-top: 8px;
 }
+
+.overview-body {
+  flex: none;
+  min-width: 0;
+}
+
+.quota-overview-list, .recent-usage {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 6px;
+}
+
+.quota-overview-item {
+  position: relative;
+  min-width: 0;
+  user-select: none;
+}
+.quota-overview-item > button:first-child { width: 100%; }
+.quota-overview-item:has(.account-order-handle) > button:first-child { padding-right: 35px; }
+.account-order-handle {
+  position: absolute;
+  inset: 6px 6px auto auto;
+  width: 26px;
+  height: 26px;
+  cursor: grab;
+  touch-action: none;
+  color: var(--text-2);
+  background: transparent;
+  border: 0;
+  border-radius: 5px;
+  font-size: 16px;
+}
+.account-order-handle:hover { background: var(--accent-bg); color: var(--accent-text); }
+.account-order-handle:active, .quota-overview-item.moving > button { cursor: grabbing; }
+.quota-overview-item.moving { opacity: .55; }
+.quota-overview-item.drop-target {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+  border-radius: 10px;
+}
+
+.quota-settings, .account-links, .zcode-attribution, .zcode-attribution fieldset {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+  font-size: 13px;
+}
+.account-links, .quota-settings {
+  padding-top: 10px;
+  border-top: 1px dashed var(--border);
+}
+.account-links + .account-add { margin-top: 0; }
+.association-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--accent-text);
+}
+.zcode-attribution { scroll-margin-top: 10px; }
+.zcode-attribution fieldset { border: none; padding: 0; }
+.zcode-attribution fieldset + fieldset { padding-top: 8px; border-top: 1px dashed var(--border); }
+.zcode-attribution legend { font-weight: 600; }
+.zcode-attribution details > label { margin-top: 10px; }
+.zcode-attribution summary { cursor: pointer; color: var(--text-2); }
+.zcode-attribution .row-end { flex-wrap: wrap; }
+.zcode-preview {
+  display: grid;
+  gap: 6px;
+  background: var(--accent-bg);
+  border-radius: 8px;
+  padding: 10px;
+  overflow-wrap: anywhere;
+}
+.quota-settings .input, .zcode-attribution .input, .account-add .form-row select {
+  font-family: inherit;
+  width: 190px;
+  max-width: 55%;
+  min-width: 0;
+  text-overflow: ellipsis;
+}
+.quota-settings .form-row, .zcode-attribution .form-row, .account-add .form-row {
+  flex-wrap: wrap;
+  row-gap: 6px;
+}
+.quota-settings .form-row > *, .zcode-attribution .form-row > *, .account-add .form-row > * {
+  margin-inline-start: auto;
+}
+.quota-status { font-size: 11px; color: var(--muted); }
+.quota-status-budget { color: var(--text-2); }
+.quota-status-eta, .quota-status-low { color: var(--warn-text); }
+.quota-status-minutes, .quota-status-depleted { color: var(--danger-text); }
+.recent-total {
+  padding: 0 2px 2px;
+  color: var(--text-2);
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.recent-usage-card {
+  position: relative;
+  cursor: default;
+  min-width: 0;
+}
+.recent-usage-card:has(button) { cursor: pointer; }
+.recent-usage-title {
+  font-family: inherit;
+  color: inherit;
+  border: none;
+  background: none;
+  cursor: inherit;
+  padding: 0;
+  text-align: left;
+}
+.recent-usage-title::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: 10px;
+}
+.recent-usage-title:focus-visible::after { outline: 2px solid var(--accent-text); }
+.recent-usage-card .chevron { pointer-events: none; }
+.recent-columns {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+}
+.recent-usage dl, .recent-usage dd { margin: 0; }
+.recent-usage dt { font-size: 11px; color: var(--text-2); overflow-wrap: anywhere; }
+.recent-usage dd {
+  font: 600 13px/1.45 var(--font-num);
+  color: var(--text-2);
+  overflow-wrap: anywhere;
+}
+.recent-columns > :first-child dd { color: var(--accent-text); }
+.recent-columns > :nth-child(2) { text-align: center; }
+.recent-columns > :last-child { text-align: right; }
+.recent-breakdown {
+  position: relative;
+  display: grid;
+  gap: 6px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+  font-size: 12px;
+  cursor: default;
+}
+.recent-breakdown dl > div { display: flex; justify-content: space-between; gap: 8px; }
+.recent-breakdown dd { font-size: 12px; }
+.quota-status-basis { display: none; font-size: 11px; color: var(--muted, inherit); }
+.quota-status:focus > .quota-status-basis, .quota-status:hover > .quota-status-basis { display: block; }
+.ov-head > .seg { flex: 1; }
+.ov-head .seg-item { flex: 1; white-space: nowrap; min-width: 0; padding-inline: 6px; }

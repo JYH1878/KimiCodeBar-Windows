@@ -8,6 +8,8 @@ export default defineConfig({
   plugins: [react()],
   test: {
     environment: "jsdom",
+    // Load the actual rules for the widget's drag/slide regression tests.
+    css: { include: [/widget\.css\?raw$/] },
     include: ["src/**/*.test.{ts,tsx}"],
     setupFiles: ["src/test/setup.ts"],
     clearMocks: true,

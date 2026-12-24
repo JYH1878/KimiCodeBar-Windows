@@ -3,6 +3,9 @@
 
 /** 单个时间窗口（7 天 / 5 小时）用量，百分比为"剩余"语义 */
 export interface QuotaDetail {
+  /** Normalized ratio, no absolute counts from the provider. */
+  ratio_only?: boolean;
+  conflicting?: boolean;
   used: number;
   limit: number;
   remaining: number;
@@ -28,6 +31,7 @@ export interface BoosterInfo {
 }
 
 export interface KimiQuota {
+  business?: boolean;
   weekly?: QuotaDetail;
   five_hour?: QuotaDetail;
   total?: TotalQuotaInfo;
@@ -80,6 +84,13 @@ export interface DeepSeekBalance {
 
 /** 单个账号的面板快照（PanelState.accounts 的元素） */
 export interface AccountPanel {
+  glm_window_trust?: [fiveHour: boolean, weekly: boolean];
+  estimates?: QuotaEstimate[];
+  recovered_at?: number;
+  monthly_sampled_at?: number;
+  monthly_live?: boolean;
+  monthly_from_quota?: boolean;
+  monthly_conflict?: boolean;
   /** 账号元数据（id / name / login_method） */
   account: Account;
   /** 该账号是否已配置任一凭证（API Key 或 OAuth） */
@@ -116,6 +127,7 @@ export type LoginMethod = "api_key" | "oauth";
 /** 应用设置：get_settings / save_settings 的载荷（与 Rust AppSettings 一致）。
  *  注意：账号列表与登录方式不在此（属 Account / 账号命令管理） */
 export interface AppSettings {
+  quota_assistant?: QuotaPreferences;
   /** 自动刷新间隔（分钟，最小 1，默认 5） */
   refresh_interval_min: number;
   /** 刷新模式：true=自适应（近 10 分钟有消耗按 1 分钟轮询，静默按固定间隔），默认 true */
@@ -146,12 +158,15 @@ export interface AppSettings {
   /** 桌面悬浮球开关（issue #58，默认 false）：双环球常驻桌面，关即销毁窗口 */
   widget_enabled: boolean;
   widget_mode: "ball" | "bar";
+  /** 贴边预览和自动收起，默认开启，与全屏自动隐藏独立。 */
+  widget_auto_dock: boolean;
+  widget_always_on_top: boolean;
   /** 悬浮球「全屏应用时自动隐藏」（默认 true）：判定为真全屏（几何铺满 ∪ QUNS 3/4，
    *  裸 QUNS=2 不算）时藏球、退出恢复；false = 球常驻不隐藏 */
   widget_auto_hide: boolean;
   /** 悬浮球整体不透明度 0.3–1.0（默认 1.0），后端保存/加载时钳制 */
   widget_opacity: number;
-  /** 悬浮球中心数字口径：null/"auto" = 自动最紧张（已有窗口剩余最低者）、"five_hour"、"weekly" */
+  /** 悬浮球自动显示剩余比例最低的窗口，也可指定 five_hour、weekly 或 monthly。 */
   widget_center_metric?: string | null;
   /** 悬浮球显示的账号 id；null = 自动选最紧张账号（有配额账号里 min(5h,7d) 剩余最低者） */
   widget_account_id?: string | null;
@@ -164,7 +179,19 @@ export interface AppSettings {
   widget_dock_edge?: string | null;
 }
 
-export type WidgetMetric = "five_hour" | "weekly";
+export type WidgetMetric = "five_hour" | "weekly" | "monthly";
+export type WidgetEdge = "left" | "right" | "top";
+/** Native geometry and interaction state, in window-local logical pixels. */
+export interface WidgetLayout {
+  revision: number;
+  mode: AppSettings["widget_mode"];
+  phase: "compact" | "details" | "strip" | "revealing" | "docking" | "dragging";
+  edge: WidgetEdge | null;
+  strip: [number, number] | null;
+  /** Start of the outgoing animation relative to the centered widget. */
+  offset?: [number, number];
+  from_details?: boolean;
+}
 export type WidgetFreshness = "live" | "loading" | "empty" | "cached" | "offline";
 export type WidgetBalanceStatus = "normal" | "warning" | "critical" | "unavailable";
 
@@ -180,6 +207,8 @@ export interface WidgetState {
   five_hour_reset_at: number | null;
   weekly_pct: number | null;
   weekly_reset_at: number | null;
+  monthly_pct?: number | null;
+  monthly_reset_at?: number | null;
   center_metric: WidgetMetric | null;
   center_pct: number | null;
   warn_threshold_pct: number;
@@ -235,6 +264,20 @@ export interface ModelUsage {
 }
 
 /** get_local_usage 的返回：本地 token 消耗统计（按账号归属，仅该账号的消耗） */
+export interface RecentUsageSnapshot {
+  measured: boolean;
+  rows: RecentUsageRow[];
+}
+
+export interface RecentUsageRow {
+  source: string;
+  account: string;
+  model: string;
+  today: number;
+  yesterday: number;
+  week: number;
+}
+
 export interface LocalUsageStats {
   /** 今日总消耗 */
   today_tokens: number;
@@ -259,6 +302,36 @@ export interface LocalUsageStats {
   ambiguous_pairing?: boolean;
 }
 
+export type ZcodeChannel = "account:bigmodel-individual-coding-plan" | "account:bigmodel-start-plan";
+
+export interface ZcodeAttributionStatus {
+  available: boolean;
+  bindings: { channel: ZcodeChannel; account: string; since_ms: number; active: boolean }[];
+  assigned_calls: number;
+  assigned_tokens: number;
+  unassigned_calls: number;
+  unassigned_tokens: number;
+  pending_channels?: ZcodeChannel[];
+  selected_channel?: ZcodeChannel | null;
+  undo: string | null;
+}
+
+export interface ZcodeBackfillScope {
+  channel: ZcodeChannel;
+  account: string;
+  from_ms: number;
+  through_ms: number;
+  workflow: "all" | "workflow" | "ordinary";
+}
+
+export interface ZcodeBackfillPreview {
+  token: string;
+  calls: number;
+  tokens: number;
+  workflow_calls: number;
+  unmatched_calls: number;
+}
+
 // ============ 主题 ============
 
 /** 主题模式："system"（跟随系统）/ "dark" / "light"，默认 system */
@@ -266,8 +339,9 @@ export type ThemeMode = "system" | "dark" | "light";
 
 // ============ 月度总量（网页凭证 refresh_token / 兼容旧 kimi-auth）============
 
-/** 月度总量：来自网页端 GetSubscriptionStats，百分比为"已用"语义 */
+/** 共享月度总量，来自主额度或网页端，百分比为已用语义。 */
 export interface MonthlyInfo {
+  breakdown_unavailable?: boolean;
   /** 月度总已用百分比（Kimi + Code 合计） */
   total_pct: number;
   /** 其中 Kimi 已用百分比（= total - code 防御计算） */
@@ -484,6 +558,7 @@ export interface ScanHealth {
 /** get_data_health 的返回：远端来源逐账号 + 本地日志来源 */
 export interface DataHealth {
   history_bytes?: number;
+  zcode?: ZcodeAttributionStatus;
   /** 生成时刻（epoch 秒），前端换算「多久以前」的基准 */
   now: number;
   /** 是否有一轮刷新在进行中 */
@@ -552,4 +627,30 @@ export interface UsageHistoryPage {
   sessions: UsageHistorySession[];
   calls: UsageHistoryCall[];
   more: boolean;
+}
+
+export type WindowKind = "five_hour" | "weekly" | "monthly";
+
+export interface QuotaEstimate {
+  kind: WindowKind;
+  reset: number;
+  sampled_at: number;
+  remaining_pct: number;
+  sample_count: number;
+  span_seconds: number;
+  rate_pph: number | null;
+  daily_budget_pct?: number;
+  stationary?: boolean;
+  exhaust_at: number | null;
+  before_reset: boolean;
+}
+
+export type QuotaEvent = "low" | "reset" | "recovered" | "risk";
+export type QuotaNoticePolicy = Partial<Record<QuotaEvent, boolean | null>>;
+
+export interface QuotaPreferences {
+  analysis: boolean;
+  defaults: QuotaNoticePolicy;
+  quiet: { start: number; end: number } | null;
+  accounts: Record<string, QuotaNoticePolicy>;
 }

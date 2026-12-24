@@ -81,7 +81,7 @@ pub fn parse_quota(json: &str) -> Result<KimiQuota, QuotaError> {
         let msg = resp.msg.as_deref().unwrap_or("");
         if resp.code == Some(500) && msg.to_lowercase().contains("coding plan") {
             return Err(QuotaError::Parse(
-                "该 Key 疑似团队套餐：请在设置里开启团队套餐并填组织/项目 ID".to_string(),
+                "请核对 Coding Plan 订阅和 Key 类型。个人套餐请用个人套餐 Key，团队套餐请用团队 Key 并在设置中填写组织和项目 ID。".to_string(),
             ));
         }
         return Err(QuotaError::Parse(format!(
@@ -107,39 +107,111 @@ pub fn parse_quota(json: &str) -> Result<KimiQuota, QuotaError> {
 /// data 段 → KimiQuota：先按 unit/number 精确认领窗口，认剩下的额度行
 /// 按出现顺序兜底（第一个补 5 小时窗、第二个补周窗）；level 原样透出
 fn map_quota(data: &QuotaDataWire) -> KimiQuota {
-    let mut five_hour: Option<QuotaDetail> = None;
-    let mut weekly: Option<QuotaDetail> = None;
-    let mut fallback: Vec<QuotaDetail> = Vec::new();
-    for row in data.limits.as_deref().unwrap_or(&[]) {
-        // TOKENS_LIMIT（旧套餐）与 CREDIT_LIMIT（积分制新套餐）都认领；其余（TIME_LIMIT 等）跳过
-        if !matches!(
-            row.kind.as_deref(),
-            Some("TOKENS_LIMIT") | Some("CREDIT_LIMIT")
-        ) {
-            continue;
-        }
-        let detail = make_window(row);
-        if row.unit == Some(3) && row.number == Some(5) && five_hour.is_none() {
-            five_hour = Some(detail);
-        } else if row.unit == Some(6) && weekly.is_none() {
-            weekly = Some(detail);
-        } else {
-            fallback.push(detail);
-        }
-    }
-    if five_hour.is_none() && !fallback.is_empty() {
-        five_hour = Some(fallback.remove(0));
-    }
-    if weekly.is_none() && !fallback.is_empty() {
-        weekly = Some(fallback.remove(0));
-    }
+    let [five_hour, weekly] = window_rows(data).map(|entry| entry.map(|(row, _)| make_window(row)));
     KimiQuota {
         weekly,
         five_hour,
         total: None,
         membership_level: data.level.clone(),
         booster: None,
+        ..Default::default()
     }
+}
+
+// Keep legacy display fallback and the assistant's identity check on the same row selection.
+fn window_rows(data: &QuotaDataWire) -> [Option<(&LimitRowWire, bool)>; 2] {
+    let mut windows = [None, None];
+    let mut fallback = Vec::new();
+    for row in data.limits.as_deref().unwrap_or(&[]) {
+        if !matches!(row.kind.as_deref(), Some("TOKENS_LIMIT" | "CREDIT_LIMIT")) {
+            continue;
+        }
+        let index = match (row.unit, row.number) {
+            (Some(3), Some(5)) => Some(0),
+            (Some(6), _) => Some(1),
+            _ => None,
+        };
+        if let Some(index) = index.filter(|&index| windows[index].is_none()) {
+            windows[index] = Some((row, true));
+        } else {
+            fallback.push((row, false));
+        }
+    }
+    let mut fallback = fallback.into_iter();
+    for window in &mut windows {
+        if window.is_none() {
+            *window = fallback.next();
+        }
+    }
+    windows
+}
+
+fn response_rows(
+    json: &str,
+    inspect: impl FnOnce([Option<(&LimitRowWire, bool)>; 2]) -> (bool, bool),
+) -> (bool, bool) {
+    let Some(data) = serde_json::from_str::<QuotaResponseWire>(json)
+        .ok()
+        .filter(|response| response.success)
+        .and_then(|response| response.data)
+    else {
+        return (false, false);
+    };
+    inspect(window_rows(&data))
+}
+
+fn absolute_usage(row: &LimitRowWire) -> Option<(f64, f64, f64)> {
+    let (total, used, left) = (row.usage?, row.current_value?, row.remaining?);
+    (total.is_finite()
+        && total > 0.0
+        && used.is_finite()
+        && used >= 0.0
+        && (0.0..=total).contains(&left)
+        && (used.min(total) / total + left / total - 1.0).abs() <= 1e-6)
+        .then_some((total, used, left))
+}
+
+fn reported_usage(row: &LimitRowWire) -> bool {
+    absolute_usage(row).is_some()
+        || row
+            .percentage
+            .is_some_and(|pct| (0.0..=100.0).contains(&pct))
+}
+
+/// Explicitly identified windows with both reported usage and a parseable reset.
+pub fn trusted_windows(json: &str) -> (bool, bool) {
+    response_rows(json, |rows| {
+        let [five_hour, weekly] = rows.map(|entry| {
+            entry.is_some_and(|(row, identified)| {
+                identified
+                    && reported_usage(row)
+                    && row
+                        .next_reset_time
+                        .and_then(DateTime::from_timestamp_millis)
+                        .is_some()
+            })
+        });
+        (five_hour, weekly)
+    })
+}
+
+/// Remove unreported numbers from refreshed snapshots, preserving valid legacy display
+/// fallback. The returned flags identify authoritative current usage independently of reset.
+pub fn prepare_assistant_quota(quota: &mut KimiQuota, json: &str) -> (bool, bool) {
+    let mut details = [&mut quota.five_hour, &mut quota.weekly].into_iter();
+    response_rows(json, |rows| {
+        let [five_hour, weekly] = rows.map(|entry| {
+            let detail = details.next().expect("one detail per GLM window");
+            match entry {
+                Some((row, identified)) if reported_usage(row) => identified,
+                _ => {
+                    *detail = None;
+                    false
+                }
+            }
+        });
+        (five_hour, weekly)
+    })
 }
 
 /// 单行 → QuotaDetail：
@@ -150,16 +222,15 @@ fn map_quota(data: &QuotaDataWire) -> KimiQuota {
 ///   nextResetTime（epoch 毫秒）非法/缺失容忍为 None
 fn make_window(row: &LimitRowWire) -> QuotaDetail {
     let used_pct = row.percentage.unwrap_or(0.0).clamp(0.0, 100.0);
-    let (used, limit, remaining, percent_remaining) =
-        match (row.usage, row.current_value, row.remaining) {
-            (Some(total), Some(used_abs), Some(remaining_abs)) if total > 0.0 => (
-                used_abs,
-                total,
-                remaining_abs,
-                (remaining_abs / total * 100.0).clamp(0.0, 100.0),
-            ),
-            _ => (used_pct, 100.0, 100.0 - used_pct, 100.0 - used_pct),
-        };
+    let (used, limit, remaining, percent_remaining) = match absolute_usage(row) {
+        Some((total, used_abs, remaining_abs)) => (
+            used_abs,
+            total,
+            remaining_abs,
+            remaining_abs / total * 100.0,
+        ),
+        None => (used_pct, 100.0, 100.0 - used_pct, 100.0 - used_pct),
+    };
     QuotaDetail {
         used,
         limit,
@@ -168,6 +239,8 @@ fn make_window(row: &LimitRowWire) -> QuotaDetail {
             .next_reset_time
             .and_then(DateTime::from_timestamp_millis),
         percent_remaining,
+        ratio_only: absolute_usage(row).is_none(),
+        conflicting: false,
     }
 }
 
@@ -400,7 +473,7 @@ mod tests {
         match err {
             QuotaError::Parse(msg) => {
                 assert!(
-                    msg.contains("该 Key 疑似团队套餐"),
+                    msg.contains("个人套餐 Key") && msg.contains("团队 Key"),
                     "应为团队套餐引导文案: {msg}"
                 );
             }
@@ -411,7 +484,7 @@ mod tests {
         assert!(parse_quota(json_en)
             .unwrap_err()
             .to_string()
-            .contains("该 Key 疑似团队套餐"));
+            .contains("团队 Key"));
         // 其他 code=500 不误伤：维持原始报错文案
         let other = r#"{"success":false,"code":500,"msg":"internal error","data":null}"#;
         let msg = parse_quota(other).unwrap_err().to_string();

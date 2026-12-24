@@ -187,6 +187,8 @@ mod tests {
 
     fn detail(used: f64, limit: f64) -> QuotaDetail {
         QuotaDetail {
+            ratio_only: false,
+            conflicting: false,
             used,
             limit,
             remaining: (limit - used).max(0.0),
@@ -372,6 +374,7 @@ mod tests {
             total_pct: 16.12,
             kimi_pct: 11.12,
             code_pct: 5.0,
+            breakdown_unavailable: false,
             reset_time: None,
         };
 

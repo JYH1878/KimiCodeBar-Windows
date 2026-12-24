@@ -1,10 +1,8 @@
-//! 桌面悬浮球（issue #58）：常驻桌面的 5 小时/7 天额度双环球。
+//! 桌面悬浮组件（issue #58）：Orbit 单轨、紧凑横条及双周期详情。
 //!
-//! 形态与交互（任务书拍板）：
-//! - Orbit 单轨显示所选周期的剩余额度，悬停展开 Dual Rail。
-//! - 可拖拽（系统 startDragging），拖拽静止 300ms 后前端调 `widget_drag_ended`，
-//!   后端按工作区判定左、右、顶边。收起时显示 12×88 或 88×12 的细条，
-//!   悬停向工作区内部展开；只在拖拽完成后保存显示器、贴边方向和收起位置。
+//! - 原生拖动期间预览工作区左、右、顶部的细条，松手后按 HWND 物理矩形落位。
+//! - 触边先唤回原形，停在主体上再查看详情。离开两秒后收回。
+//!   定时和几何见 interaction，窗口移动、命中和拖动收尾见 native。
 //! - 全屏应用活跃时自动隐藏，退出恢复；判定独立于托盘/通知的共享守卫：
 //!   几何 ∪ QUNS∈{3,4}，另补「QUNS=2 + 铺满窗口扫描佐证」（裸 QUNS=2 不藏——
 //!   2026-10-03 QUNS 卡 2 事故；佐证分支防启动/重建期前台被本进程隐藏窗口占据
@@ -20,7 +18,12 @@
 //!
 //! 布局与存储使用逻辑像素，读写系统坐标时用目标显示器的 scale_factor 换算。
 
-use std::sync::atomic::{AtomicU64, Ordering};
+mod interaction;
+mod menu;
+mod native;
+
+use interaction::{Phase, WidgetLayout};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Instant;
 
@@ -39,8 +42,6 @@ pub const FREE_SIZE: (f64, f64) = (96.0, 96.0);
 const RAIL_SIZE: (f64, f64) = (176.0, 108.0);
 /// 贴边细条窗口逻辑尺寸（前端渲染竖向两段色条）
 pub const DOCK_SIZE: (f64, f64) = (12.0, 88.0);
-/// 贴边判定阈值（逻辑像素）：窗口左/右边缘与所在显示器工作区对应边缘距离 ≤ 12 判贴边
-pub const DOCK_EDGE_THRESHOLD: f64 = 12.0;
 /// 默认位内缩（逻辑像素）：主屏工作区右下角向内缩 24
 pub const DEFAULT_MARGIN: f64 = 24.0;
 /// 全屏守卫探测周期（秒）
@@ -55,12 +56,14 @@ static WIDGET_INSTANCE_SEQ: AtomicU64 = AtomicU64::new(0);
 const DESTROY_CONFIRM_TIMEOUT_SECS: u64 = 5;
 
 /// 悬浮球窗口生命周期簿记（快速开关核心状态；纯决策函数只吃快照，单测不碰全局）
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct WidgetLifecycle {
-    mode: storage::WidgetMode,
-    expanded: bool,
+    layout: WidgetLayout,
+    auto_dock: bool,
+    always_on_top: bool,
+    menu_open: bool,
     anchor: WidgetAnchor,
-    drag_origin: Option<tauri::PhysicalPosition<i32>>,
+    drag: Option<native::Drag>,
     /// 当前窗口代次（0 = 从未创建过窗口）
     generation: u64,
     /// destroy() 已请求、尚未收到 Destroyed 确认——此时 Tauri 窗口表里是
@@ -75,9 +78,11 @@ struct WidgetLifecycle {
 impl WidgetLifecycle {
     const fn new() -> Self {
         WidgetLifecycle {
-            mode: storage::WidgetMode::Ball,
-            expanded: false,
-            drag_origin: None,
+            layout: WidgetLayout::INITIAL,
+            auto_dock: true,
+            always_on_top: true,
+            menu_open: false,
+            drag: None,
             anchor: WidgetAnchor {
                 position: None,
                 monitor: None,
@@ -95,21 +100,32 @@ impl WidgetLifecycle {
 struct WidgetAnchor {
     position: Option<(f64, f64)>,
     monitor: Option<String>,
-    edge: Option<String>,
+    edge: Option<&'static str>,
 }
 
 impl From<&storage::Settings> for WidgetAnchor {
     fn from(settings: &storage::Settings) -> Self {
+        let edge = known_edge(settings.widget_dock_edge.as_deref());
+        let mut position = settings.widget_x.zip(settings.widget_y);
+        // Keep the strip's center when disabling docking. Do not reinterpret a
+        // saved strip's top-left corner as the origin of the much larger body.
+        if edge.is_some() && !settings.widget_auto_dock {
+            let (w, h) = rest_size(settings.widget_mode, edge);
+            position =
+                position.map(|(x, y)| dragged_anchor((x, y, w, h), settings.widget_mode, None));
+        }
         Self {
-            position: settings.widget_x.zip(settings.widget_y),
+            position,
             monitor: settings.widget_monitor.clone(),
-            edge: known_edge(settings.widget_dock_edge.as_deref()).map(str::to_owned),
+            edge: edge.filter(|_| settings.widget_auto_dock),
         }
     }
 }
 
 /// 生命周期全局状态（锁中毒不致命：恢复数据继续用）
 static WIDGET_LIFECYCLE: Mutex<WidgetLifecycle> = Mutex::new(WidgetLifecycle::new());
+/// “本次隐藏” never changes the persisted startup preference.
+static HIDDEN_THIS_RUN: AtomicBool = AtomicBool::new(false);
 /// reconcile 串行锁：Destroyed 回调 / 守卫 ticker / save_settings 三处都可能触发
 /// 补建，并发下「都判无窗口→都建」会撞 label（第二次报已存在错）——串行后天然去重
 static WIDGET_RECONCILE_LOCK: Mutex<()> = Mutex::new(());
@@ -125,6 +141,7 @@ fn lifecycle_lock() -> MutexGuard<'static, WidgetLifecycle> {
 pub enum WidgetMetric {
     FiveHour,
     Weekly,
+    Monthly,
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, PartialEq)]
@@ -168,6 +185,8 @@ pub struct WidgetState {
     pub five_hour_reset_at: Option<i64>,
     pub weekly_pct: Option<f64>,
     pub weekly_reset_at: Option<i64>,
+    pub monthly_pct: Option<f64>,
+    pub monthly_reset_at: Option<i64>,
     pub center_metric: Option<WidgetMetric>,
     pub center_pct: Option<f64>,
     pub warn_threshold_pct: f64,
@@ -184,6 +203,7 @@ pub struct WidgetAccountSnapshot {
     pub name: String,
     pub five_hour_pct: Option<f64>,
     pub weekly_pct: Option<f64>,
+    pub monthly_pct: Option<f64>,
     /// 余额金额（quota 类为 None）
     pub balance: Option<f64>,
     /// 余额币种（quota 类为 None）
@@ -193,12 +213,11 @@ pub struct WidgetAccountSnapshot {
 }
 
 impl WidgetAccountSnapshot {
-    /// 该账号最紧张的窗口剩余（5h 与 7d 中较低者；都无数据为 None）
     fn tightest_pct(&self) -> Option<f64> {
-        match (self.five_hour_pct, self.weekly_pct) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        }
+        [self.five_hour_pct, self.weekly_pct, self.monthly_pct]
+            .into_iter()
+            .flatten()
+            .reduce(f64::min)
     }
 
     /// 该账号是否有可展示的数据（配额窗口或余额任一有值）
@@ -260,6 +279,44 @@ fn widget_center(
     widget_center_at(five_hour_pct, weekly_pct, metric, None, None, 0)
 }
 
+fn choose_center(
+    state: &WidgetState,
+    metric: Option<&str>,
+    now: i64,
+) -> Option<(WidgetMetric, f64)> {
+    let candidates = [
+        (
+            "five_hour",
+            WidgetMetric::FiveHour,
+            state.five_hour_pct,
+            state.five_hour_reset_at,
+        ),
+        (
+            "weekly",
+            WidgetMetric::Weekly,
+            state.weekly_pct,
+            state.weekly_reset_at,
+        ),
+        (
+            "monthly",
+            WidgetMetric::Monthly,
+            state.monthly_pct,
+            state.monthly_reset_at,
+        ),
+    ];
+    let valid = candidates.iter().filter_map(|&(key, kind, pct, reset)| {
+        Some((key, kind, pct?, reset.is_some_and(|t| t <= now)))
+    });
+    if let Some((_, kind, pct, _)) = valid.clone().find(|(key, ..)| Some(*key) == metric) {
+        return Some((kind, pct));
+    }
+    // A missing pin falls back to auto without changing the saved preference.
+    valid
+        .min_by(|a, b| a.3.cmp(&b.3).then_with(|| a.2.total_cmp(&b.2)))
+        .map(|(_, kind, pct, _)| (kind, pct))
+}
+
+#[cfg(test)]
 fn widget_center_at(
     five_hour_pct: Option<f64>,
     weekly_pct: Option<f64>,
@@ -268,95 +325,23 @@ fn widget_center_at(
     weekly_reset_at: Option<i64>,
     now: i64,
 ) -> Option<(WidgetMetric, f64)> {
-    match metric {
-        Some("five_hour") if five_hour_pct.is_some() => {
-            return five_hour_pct.map(|pct| (WidgetMetric::FiveHour, pct));
-        }
-        Some("weekly") if weekly_pct.is_some() => {
-            return weekly_pct.map(|pct| (WidgetMetric::Weekly, pct));
-        }
-        _ => {}
-    }
-    let tightest = |five: Option<f64>, weekly: Option<f64>| match (five, weekly) {
-        (Some(a), Some(b)) if b < a => Some((WidgetMetric::Weekly, b)),
-        (Some(a), _) => Some((WidgetMetric::FiveHour, a)),
-        (None, Some(b)) => Some((WidgetMetric::Weekly, b)),
-        (None, None) => None,
-    };
-    let current = |pct: Option<f64>, reset: Option<i64>| {
-        pct.filter(|_| reset.map_or(true, |timestamp| timestamp > now))
-    };
-    let five_current = current(five_hour_pct, five_hour_reset_at);
-    let weekly_current = current(weekly_pct, weekly_reset_at);
-    if five_current.is_some() || weekly_current.is_some() {
-        tightest(five_current, weekly_current)
-    } else {
-        tightest(five_hour_pct, weekly_pct)
-    }
-}
-
-/// 贴边判定（纯函数，任务书 1c，逻辑像素）：窗口矩形 (x, y, w, h) 与所在显示器
-/// 工作区矩形 (x, y, w, h)，窗口左/右「外侧边」与工作区对应边缘的距离 ≤
-/// DOCK_EDGE_THRESHOLD 判为贴该边。**越出边缘（负距离）一律算贴**：用户按住球往边上推，
-/// 窗口会跟着抓点越出屏幕边缘最多一个球宽（抓点偏移）——只认 ±阈值 会让「推到最边」
-/// 这个最自然的动作永远判不到（2026-10-02 实机复现：抓球心推到极左 = 越出 46px → 拒绝）；
-/// 两侧优先以保持原有角落吸附习惯；仅顶边命中时吸附到顶部。
-pub fn detect_dock_edge(
-    win: (f64, f64, f64, f64),
-    work_area: (f64, f64, f64, f64),
-) -> Option<&'static str> {
-    let (wx, wy, ww, _) = win;
-    let (ax, ay, aw, _) = work_area;
-    let left_gap = wx - ax;
-    let right_gap = (ax + aw) - (wx + ww);
-    let tol = DOCK_EDGE_THRESHOLD;
-    let left_hit = left_gap <= tol;
-    let right_hit = right_gap <= tol;
-    match (left_hit, right_hit) {
-        (true, true) if left_gap.abs() <= right_gap.abs() => Some("left"),
-        (true, true) => Some("right"),
-        (true, false) => Some("left"),
-        (false, true) => Some("right"),
-        (false, false) if wy - ay <= tol => Some("top"),
-        (false, false) => None,
-    }
+    choose_center(
+        &WidgetState {
+            five_hour_pct,
+            weekly_pct,
+            five_hour_reset_at,
+            weekly_reset_at,
+            ..Default::default()
+        },
+        metric,
+        now,
+    )
 }
 
 /// 点是否落在矩形内（纯函数，物理像素；右/下边界取开区间）。
 /// 悬浮球「指针还在不在窗口里」判定用（收细条前复查真实光标位置）
 pub(crate) fn point_in_rect(p: (i32, i32), r: (i32, i32, i32, i32)) -> bool {
     p.0 >= r.0 && p.0 < r.2 && p.1 >= r.1 && p.1 < r.3
-}
-
-/// Recheck the physical pointer after the WebView2 hover delay. Its pointerleave
-/// can be synthetic when the HWND moves or changes size under a stationary cursor.
-#[cfg(windows)]
-fn cursor_inside_window(window: &WebviewWindow) -> bool {
-    use windows_sys::Win32::Foundation::{POINT, RECT};
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetCursorPos, GetWindowRect, IsWindowVisible,
-    };
-
-    let Ok(hwnd) = window.hwnd() else {
-        return false;
-    };
-    let mut cursor = POINT::default();
-    let mut bounds = RECT::default();
-    // SAFETY: Both functions write to valid stack values and use the live HWND.
-    unsafe {
-        IsWindowVisible(hwnd.0) != 0
-            && GetCursorPos(&mut cursor) != 0
-            && GetWindowRect(hwnd.0, &mut bounds) != 0
-            && point_in_rect(
-                (cursor.x, cursor.y),
-                (bounds.left, bounds.top, bounds.right, bounds.bottom),
-            )
-    }
-}
-
-#[cfg(not(windows))]
-fn cursor_inside_window(_window: &WebviewWindow) -> bool {
-    false
 }
 
 #[cfg(windows)]
@@ -407,13 +392,18 @@ fn start_system_drag(window: &WebviewWindow) -> Result<(), String> {
 
 #[cfg(windows)]
 fn physical_window_rect(window: &WebviewWindow) -> Result<(i32, i32, i32, i32), String> {
+    let hwnd = window.hwnd().map_err(|error| error.to_string())?;
+    hwnd_bounds(hwnd.0 as isize)
+}
+
+#[cfg(windows)]
+fn hwnd_bounds(hwnd: isize) -> Result<(i32, i32, i32, i32), String> {
     use windows_sys::Win32::Foundation::RECT;
     use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect;
 
-    let hwnd = window.hwnd().map_err(|error| error.to_string())?;
     let mut rect = RECT::default();
     // SAFETY: The live HWND and a valid stack rectangle are passed to Win32.
-    if unsafe { GetWindowRect(hwnd.0, &mut rect) } == 0 {
+    if unsafe { GetWindowRect(hwnd as _, &mut rect) } == 0 {
         return Err(std::io::Error::last_os_error().to_string());
     }
     Ok((
@@ -520,6 +510,11 @@ pub fn compute_widget_state(panel: &PanelState, settings: &storage::Settings) ->
                 name: a.account.name.clone(),
                 five_hour_pct: quota_reading(quota.and_then(|q| q.five_hour.as_ref())),
                 weekly_pct: quota_reading(quota.and_then(|q| q.weekly.as_ref())),
+                monthly_pct: a
+                    .active_monthly()
+                    .filter(|_| !is_balance && !a.account.is_glm())
+                    .map(|m| 100.0 - m.total_pct)
+                    .filter(|p| (0.0..=100.0).contains(p)),
                 balance,
                 balance_currency: balance.map(|_| "CNY".to_string()),
                 balance_pct: balance_pct(balance, settings.deepseek_warn_threshold)
@@ -577,6 +572,15 @@ pub fn compute_widget_state(panel: &PanelState, settings: &storage::Settings) ->
     state.updated_at = source.fetched_at.filter(|ts| state.has_data && *ts > 0);
     state.five_hour_pct = snapshot.five_hour_pct;
     state.weekly_pct = snapshot.weekly_pct;
+    state.monthly_pct = snapshot.monthly_pct;
+    if state.monthly_pct.is_some() {
+        state.monthly_reset_at = source
+            .active_monthly()
+            .and_then(crate::commands::quota_view::reset_second);
+        if state.five_hour_pct.is_none() && state.weekly_pct.is_none() {
+            state.updated_at = source.monthly_sampled_at;
+        }
+    }
     let reset_at = |window: Option<&QuotaDetail>| {
         window
             .and_then(|d| d.reset_time)
@@ -591,12 +595,9 @@ pub fn compute_widget_state(panel: &PanelState, settings: &storage::Settings) ->
             state.weekly_reset_at = reset_at(quota.weekly.as_ref());
         }
     }
-    if let Some((metric, percent)) = widget_center_at(
-        state.five_hour_pct,
-        state.weekly_pct,
+    if let Some((metric, percent)) = choose_center(
+        &state,
         settings.widget_center_metric.as_deref(),
-        state.five_hour_reset_at,
-        state.weekly_reset_at,
         chrono::Utc::now().timestamp(),
     ) {
         state.center_metric = Some(metric);
@@ -678,6 +679,11 @@ pub(crate) fn spawn_reconcile(app: &AppHandle) {
     tauri::async_runtime::spawn_blocking(move || reconcile(&app));
 }
 
+pub(crate) fn resume_after_settings(app: &AppHandle) {
+    HIDDEN_THIS_RUN.store(false, Ordering::SeqCst);
+    spawn_reconcile(app);
+}
+
 /// 按设置收敛悬浮球窗口的存在性（启动 / save_settings / Destroyed 确认后调用）：
 /// 开 → 懒创建；关 → 销毁；销毁中重开 → 等确认自动补建。
 /// 串行锁防三处触发源并发补建撞 label（见 WIDGET_RECONCILE_LOCK）。
@@ -687,7 +693,7 @@ pub fn reconcile(app: &AppHandle) {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let enabled = storage::load_settings()
-        .map(|s| s.widget_enabled)
+        .map(|s| s.widget_enabled && !HIDDEN_THIS_RUN.load(Ordering::SeqCst))
         .unwrap_or(false);
     let window_in_table = app.get_webview_window(WIDGET_LABEL).is_some();
     let (generation, destroy_pending, destroy_age, timeout_warned) = {
@@ -735,7 +741,7 @@ pub fn reconcile(app: &AppHandle) {
             }
         }
         WidgetReconcileAction::None if enabled => {
-            // Serialize resizes with synchronous drag/hover commands on the UI thread.
+            // Serialize resizes with the native interaction watcher on the UI thread.
             // Window creation/destruction stays on the existing reconcile path.
             let handle = app.clone();
             let _ = app.run_on_main_thread(move || {
@@ -746,15 +752,8 @@ pub fn reconcile(app: &AppHandle) {
                     handle.get_webview_window(WIDGET_LABEL),
                     storage::load_settings(),
                 ) {
-                    let (mode, expanded, anchor) = {
-                        let lc = lifecycle_lock();
-                        (lc.mode, lc.expanded, lc.anchor.clone())
-                    };
-                    if settings.widget_enabled
-                        && mode != settings.widget_mode
-                        && restore_widget_layout(&window, &anchor, settings.widget_mode, expanded)
-                    {
-                        lifecycle_lock().mode = settings.widget_mode;
+                    if settings.widget_enabled {
+                        native::sync_preferences(&window, &settings);
                     }
                 }
             });
@@ -763,13 +762,13 @@ pub fn reconcile(app: &AppHandle) {
     }
 }
 
-/// 创建悬浮球窗口：无边框透明置顶、不进任务栏、不可调尺寸、不抢焦点，
+/// 创建悬浮球窗口：无边框透明、按偏好置顶、不进任务栏、不可调尺寸、不抢焦点，
 /// 先按设置定位再 show（避免闪现在默认位）。全程只 show，绝不 set_focus。
 /// 创建即登记代次并挂 Destroyed 监听（销毁确认 + 补建的唯二入口之一）
 fn create_widget_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
     let settings = storage::load_settings().unwrap_or_default();
     let anchor = WidgetAnchor::from(&settings);
-    let (width, height) = rest_size(settings.widget_mode, anchor.edge.as_deref());
+    let (width, height) = rest_size(settings.widget_mode, anchor.edge);
     let window = tauri::WebviewWindowBuilder::new(
         app,
         WIDGET_LABEL,
@@ -778,7 +777,7 @@ fn create_widget_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
     .title("KimiCodeBar")
     .decorations(false)
     .transparent(true)
-    .always_on_top(true)
+    .always_on_top(settings.widget_always_on_top)
     .inner_size(width, height)
     .skip_taskbar(true)
     .resizable(false)
@@ -790,15 +789,24 @@ fn create_widget_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
     {
         let mut lc = lifecycle_lock();
         lc.generation = generation;
-        lc.mode = settings.widget_mode;
-        lc.expanded = false;
+        lc.layout = WidgetLayout {
+            revision: lc.layout.revision + 1,
+            mode: settings.widget_mode,
+            phase: Phase::rest(anchor.edge),
+            edge: anchor.edge,
+            strip: anchor.edge.map(|_| (0.0, 0.0)),
+            ..WidgetLayout::INITIAL
+        };
+        lc.auto_dock = settings.widget_auto_dock;
+        lc.always_on_top = settings.widget_always_on_top;
+        lc.menu_open = false;
         lc.anchor = anchor.clone();
-        lc.drag_origin = None;
+        lc.drag = None;
         lc.destroy_pending = false;
         lc.destroy_requested_at = None;
         lc.destroy_timeout_warned = false;
     }
-    spawn_cursor_hit_guard(window.clone(), generation);
+    window.on_menu_event(menu::handle);
     // Destroyed 确认：窗口真正从 Tauri 窗口表移除后回调（tauri 先移表项再派发监听器）。
     // 代次不符 = 旧窗口的迟到/重复通知 → 忽略；有效确认 → 清销毁中状态并按最新
     // 设置补建。回调跑在事件循环线程，建窗须转异步任务（同线程投递建窗消息会卡死）
@@ -822,7 +830,14 @@ fn create_widget_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
         tracing::info!("悬浮球窗口已确认销毁（第 {generation} 代），按最新设置补建检查");
         spawn_reconcile(&listen_app);
     });
-    restore_widget_layout(&window, &anchor, settings.widget_mode, false);
+    native::restore(
+        &window,
+        &anchor,
+        settings.widget_mode,
+        Phase::rest(anchor.edge),
+        false,
+    );
+    native::watch(window.clone(), generation);
     // 创建期全屏判定（与守卫每跳同款 widget_hide_decision_with_covering）：稳态矩阵
     // 之外补「QUNS=2 + 存在铺满屏幕的可见全屏窗口（covering 扫描，不看前台）」——
     // 启动/重建时本进程的隐藏窗口可能被 WebView2 激活成前台（own-pid 排除 → 前台
@@ -905,8 +920,13 @@ fn free_size(mode: storage::WidgetMode) -> (f64, f64) {
     }
 }
 
-fn known_edge(edge: Option<&str>) -> Option<&str> {
-    edge.filter(|e| matches!(*e, "left" | "right" | "top"))
+fn known_edge(edge: Option<&str>) -> Option<&'static str> {
+    match edge? {
+        "left" => Some("left"),
+        "right" => Some("right"),
+        "top" => Some("top"),
+        _ => None,
+    }
 }
 
 fn rest_size(mode: storage::WidgetMode, edge: Option<&str>) -> (f64, f64) {
@@ -971,89 +991,6 @@ fn physical_widget_rect(rect: Rect, scale: f64) -> (i32, i32, i32, i32) {
     (left, top, pixel(x + w) - left, pixel(y + h) - top)
 }
 
-fn widget_point_interactive(
-    mode: storage::WidgetMode,
-    edge: Option<&str>,
-    expanded: bool,
-    point: (i32, i32),
-    window_size: (i32, i32),
-    scale: f64,
-) -> bool {
-    let scaled_rect = |rect: Rect| {
-        let (x, y, w, h) = rect;
-        let left = (x * scale).round() as i32;
-        let top = (y * scale).round() as i32;
-        (
-            left,
-            top,
-            ((x + w) * scale).round() as i32,
-            ((y + h) * scale).round() as i32,
-        )
-    };
-    if edge.is_some() && !expanded {
-        return point_in_rect(point, (0, 0, window_size.0, window_size.1));
-    }
-    let body = if expanded {
-        scaled_rect((12.0, 12.0, 152.0, 84.0))
-    } else {
-        match mode {
-            storage::WidgetMode::Ball => scaled_rect((12.0, 12.0, 72.0, 72.0)),
-            storage::WidgetMode::Bar => scaled_rect((20.0, 0.0, 152.0, 40.0)),
-        }
-    };
-    if point_in_rect(point, body) {
-        return true;
-    }
-    expanded
-        && match edge {
-            Some("left") => point_in_rect(point, scaled_rect((0.0, 10.0, 12.0, 88.0))),
-            Some("right") => point_in_rect(point, scaled_rect((164.0, 10.0, 12.0, 88.0))),
-            Some("top") => point_in_rect(point, scaled_rect((44.0, 0.0, 88.0, 12.0))),
-            _ => false,
-        }
-}
-
-#[cfg(windows)]
-fn pointer_is_interactive(window: &WebviewWindow) -> Option<bool> {
-    let (x, y, width, height) = physical_window_rect(window).ok()?;
-    let (pointer_x, pointer_y) = physical_cursor_position()?;
-    let (mode, expanded, edge, dragging) = {
-        let lc = lifecycle_lock();
-        (
-            lc.mode,
-            lc.expanded,
-            lc.anchor.edge.clone(),
-            lc.drag_origin.is_some(),
-        )
-    };
-    if dragging {
-        return Some(true);
-    }
-    let logical_width = if expanded {
-        176.0
-    } else {
-        match edge.as_deref() {
-            Some("left" | "right") => 12.0,
-            Some("top") => 88.0,
-            _ if mode == storage::WidgetMode::Bar => 192.0,
-            _ => 96.0,
-        }
-    };
-    let scale = if width == 0 {
-        1.0
-    } else {
-        f64::from(width) / logical_width
-    };
-    Some(widget_point_interactive(
-        mode,
-        edge.as_deref(),
-        expanded,
-        (pointer_x - x, pointer_y - y),
-        (width, height),
-        scale,
-    ))
-}
-
 #[cfg(windows)]
 fn set_window_transparent(hwnd: isize, transparent: bool) -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -1070,58 +1007,6 @@ fn set_window_transparent(hwnd: isize, transparent: bool) -> bool {
     };
     next == current || unsafe { SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next) } != 0
 }
-
-#[cfg(windows)]
-fn spawn_cursor_hit_guard(window: WebviewWindow, generation: u64) {
-    let hwnd = window.hwnd().ok().map(|hwnd| hwnd.0 as isize);
-    tauri::async_runtime::spawn(async move {
-        let mut ticker = tokio::time::interval(std::time::Duration::from_millis(30));
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let mut interactive = true;
-        loop {
-            ticker.tick().await;
-            if WIDGET_INSTANCE_SEQ.load(Ordering::SeqCst) != generation
-                || window
-                    .app_handle()
-                    .get_webview_window(WIDGET_LABEL)
-                    .is_none()
-            {
-                return;
-            }
-            if lifecycle_lock().destroy_pending {
-                continue;
-            }
-            let Some(next) = pointer_is_interactive(&window) else {
-                continue;
-            };
-            if next == interactive {
-                continue;
-            }
-            if !next {
-                let _ = window.emit("widget-cursor-activity", false);
-            }
-            let native_ok = hwnd.is_some_and(|hwnd| set_window_transparent(hwnd, !next));
-            if !native_ok {
-                continue;
-            }
-            match window.set_ignore_cursor_events(!next) {
-                Ok(()) => {
-                    interactive = next;
-                    tracing::debug!("悬浮组件指针命中状态：interactive={next}");
-                    if next {
-                        let _ = window.emit("widget-cursor-activity", true);
-                    }
-                }
-                Err(error) => {
-                    tracing::debug!("悬浮组件指针命中状态切换失败：{error}");
-                }
-            }
-        }
-    });
-}
-
-#[cfg(not(windows))]
-fn spawn_cursor_hit_guard(_window: WebviewWindow, _generation: u64) {}
 
 fn place_widget(window: &WebviewWindow, monitor: &Monitor, rect: Rect) -> bool {
     let (x, y, w, h) = physical_widget_rect(rect, monitor.scale_factor());
@@ -1178,203 +1063,36 @@ fn matches_saved_monitor(anchor: &WidgetAnchor, name: Option<&str>, area: Rect) 
         .is_some_and(|(x, y)| x >= ax && x < ax + aw && y >= ay && y < ay + ah)
 }
 
-fn restore_widget_layout(
-    window: &WebviewWindow,
-    anchor: &WidgetAnchor,
-    mode: storage::WidgetMode,
-    expanded: bool,
-) -> bool {
-    let app = window.app_handle();
-    let monitors = app.available_monitors().unwrap_or_default();
-    let saved = monitors
-        .into_iter()
-        .find(|m| matches_saved_monitor(anchor, m.name().map(String::as_str), work_area(m)));
-    let remembered = saved.is_some();
-    let Some(monitor) = saved.or_else(|| app.primary_monitor().ok().flatten()) else {
-        return false;
-    };
-    let area = work_area(&monitor);
-    let edge = anchor.edge.as_deref();
-    let (w, h) = rest_size(mode, edge);
-    let position = anchor.position.filter(|_| remembered).unwrap_or((
-        area.0 + area.2 - w - DEFAULT_MARGIN,
-        area.1 + area.3 - h - DEFAULT_MARGIN,
-    ));
-    // Reuse the clamped rest position first so expansion contains the strip
-    // even when the taskbar/work area moved since the last save.
-    let (x, y, _, _) = widget_rect(area, position, mode, edge, false);
-    let rect = widget_rect(area, (x, y), mode, edge, expanded);
-    place_widget(window, &monitor, rect)
-}
-
-#[derive(Clone, Serialize)]
-pub struct WidgetDragPlacement {
-    edge: Option<String>,
-    expanded: bool,
-}
-
 fn dragged_anchor(rect: Rect, mode: storage::WidgetMode, edge: Option<&str>) -> (f64, f64) {
     let (x, y, width, height) = rect;
     let rest = rest_size(mode, edge);
     (x + (width - rest.0) / 2.0, y + (height - rest.1) / 2.0)
 }
 
-/// Persist the same anchor used by cold-start restore and hover transitions.
+/// One system move per pointer gesture. The native watcher owns release
+/// detection, including when WebView2 never receives pointerup.
 #[tauri::command]
-pub fn widget_drag_ended(window: WebviewWindow) -> Result<Option<WidgetDragPlacement>, String> {
-    if window.label() != WIDGET_LABEL || lifecycle_lock().destroy_pending {
-        return Err("Widget is unavailable".into());
-    }
-    #[cfg(windows)]
-    if primary_button_down() {
-        tracing::debug!("widget-drag-defer：悬浮组件拖拽收尾等待实际松键");
-        return Ok(None);
-    }
-    let origin = lifecycle_lock().drag_origin.take();
-    // Mixed-DPI movement can legitimately jump between move events. Read the
-    // settled HWND after release so an earlier event cannot replace the drop.
-    let (physical_x, physical_y, physical_width, physical_height) = physical_window_rect(&window)?;
-    let position = tauri::PhysicalPosition::new(physical_x, physical_y);
-    if origin.is_none() || origin == Some(position) {
-        let lc = lifecycle_lock();
-        return Ok(Some(WidgetDragPlacement {
-            edge: lc.anchor.edge.clone(),
-            expanded: lc.expanded,
-        }));
-    }
-    let pointer = physical_cursor_position().or_else(|| {
-        window
-            .cursor_position()
-            .ok()
-            .map(|point| (point.x as i32, point.y as i32))
-    });
-    // A cursor that has already moved away must not select a different monitor.
-    let bounds = (
-        physical_x,
-        physical_y,
-        physical_x + physical_width,
-        physical_y + physical_height,
-    );
-    let pointer_monitor = pointer
-        .filter(|point| point_in_rect(*point, bounds))
-        .and_then(|(x, y)| {
-            window
-                .monitor_from_point(f64::from(x), f64::from(y))
-                .ok()
-                .flatten()
-        });
-    let monitor = pointer_monitor
-        .or_else(|| window.current_monitor().ok().flatten())
-        .or_else(|| window.primary_monitor().ok().flatten())
-        .ok_or("Widget monitor is unavailable")?;
-    let scale = monitor.scale_factor();
-    let pos = tauri::PhysicalPosition::new(physical_x, physical_y).to_logical::<f64>(scale);
-    let size = tauri::PhysicalSize::new(physical_width as u32, physical_height as u32)
-        .to_logical::<f64>(scale);
-    let area = work_area(&monitor);
-    let bounds = (pos.x, pos.y, size.width, size.height);
-    let edge = detect_dock_edge(bounds, area);
-    let mut settings = storage::load_settings()?;
-    let mode = settings.widget_mode;
-    let rect = widget_rect(area, dragged_anchor(bounds, mode, edge), mode, edge, false);
-    if !place_widget(&window, &monitor, rect) {
-        return Err("Could not place the widget".into());
-    }
-    settings.widget_x = Some(rect.0);
-    settings.widget_y = Some(rect.1);
-    settings.widget_monitor = monitor.name().cloned();
-    settings.widget_dock_edge = edge.map(str::to_owned);
-    storage::save_settings(&settings)?;
-    {
-        let mut lc = lifecycle_lock();
-        lc.expanded = false;
-        lc.mode = mode;
-        lc.anchor = WidgetAnchor::from(&settings);
-    }
-    tracing::info!(
-        "widget-drag-write：物理矩形=({physical_x},{physical_y},{physical_width},{physical_height}) 指针={pointer:?} 显示器={:?} DPI={scale} 逻辑锚点=({},{}) 贴边={edge:?}，位置已落盘",
-        settings.widget_monitor,
-        rect.0,
-        rect.1,
-    );
-    Ok(Some(WidgetDragPlacement {
-        edge: settings.widget_dock_edge,
-        expanded: false,
-    }))
+pub fn widget_start_drag(window: WebviewWindow) -> Result<WidgetLayout, String> {
+    native::begin_drag(&window)
 }
 
-/// Latch the original HWND position before starting the system move loop.
 #[tauri::command]
-pub fn widget_start_drag(window: WebviewWindow) -> Result<(), String> {
-    if window.label() != WIDGET_LABEL || lifecycle_lock().destroy_pending {
-        return Err("Widget is unavailable".into());
-    }
-    if lifecycle_lock().drag_origin.is_some() {
-        return Ok(());
-    }
-    #[cfg(windows)]
-    if !primary_button_down() {
-        return Err("Primary button was released before dragging".into());
-    }
-    let (x, y, _, _) = physical_window_rect(&window)?;
-    let origin = tauri::PhysicalPosition::new(x, y);
-    lifecycle_lock().drag_origin = Some(origin);
-    tracing::debug!("widget-drag-start：origin={origin:?}");
-    if let Err(error) = start_system_drag(&window) {
-        lifecycle_lock().drag_origin = None;
-        return Err(error);
-    }
-    Ok(())
+pub async fn widget_menu(window: WebviewWindow) -> Result<(), String> {
+    menu::show(window).await
 }
 
-/// Return the actual expansion state after rechecking the pointer on the UI thread.
-#[tauri::command]
-pub fn widget_set_expanded(window: WebviewWindow, expanded: bool) -> bool {
-    let (current, mode, anchor, blocked) = {
-        let lc = lifecycle_lock();
-        (
-            lc.expanded,
-            lc.mode,
-            lc.anchor.clone(),
-            lc.destroy_pending || lc.drag_origin.is_some(),
-        )
-    };
-    if window.label() != WIDGET_LABEL || blocked || current == expanded {
-        tracing::debug!(
-            "悬浮组件展开请求被状态短路：expanded={expanded} current={current} mode={mode:?} blocked={blocked}"
-        );
-        return current;
-    }
-    if cursor_inside_window(&window) != expanded {
-        tracing::debug!(
-            "悬浮组件展开请求被真实光标拒绝：expanded={expanded} current={current} 光标在窗内={}",
-            cursor_inside_window(&window)
-        );
-        return current;
-    }
-    tracing::debug!(
-        "悬浮组件执行布局切换：expanded={expanded} mode={mode:?} edge={:?}",
-        anchor.edge
-    );
-    if restore_widget_layout(&window, &anchor, mode, expanded) {
-        lifecycle_lock().expanded = expanded;
-        return expanded;
-    }
-    current
-}
-
-/// 点击球体打开主面板：复用托盘左键显示面板路径（优先托盘定位，取不到 rect 退化 show+focus）
+/// 双击组件或从快捷菜单打开主面板，沿用托盘的定位方式。
 #[tauri::command]
 pub fn open_main_panel(app: AppHandle) {
-    tracing::info!("悬浮球点击：打开主面板");
+    tracing::info!("悬浮组件：打开主面板");
     crate::panel::show_panel_for_second_instance(&app);
 }
 
-/// 球前端首屏布局：当前贴边状态（"left"/"right"/"top"/None），前端据此决定渲染球还是细条。
-/// （WidgetState 契约只含展示数据不含布局，布局由本命令 + widget_drag_ended 返回值维护）
+/// Subscribe to widget-layout before reading this snapshot. Its revision
+/// orders it with drag events, animations, and settings changes.
 #[tauri::command]
-pub fn get_widget_layout() -> Option<String> {
-    known_edge(storage::load_settings().ok()?.widget_dock_edge.as_deref()).map(str::to_owned)
+pub fn get_widget_layout() -> WidgetLayout {
+    lifecycle_lock().layout
 }
 
 /// 球前端首屏数据：当前内存态快照 + 设置口径解析（浏览器/球窗启动时立即调用一次）
@@ -1575,6 +1293,7 @@ mod tests {
             name: name.to_string(),
             five_hour_pct: five,
             weekly_pct: weekly,
+            monthly_pct: None,
             balance: None,
             balance_currency: None,
             balance_pct: None,
@@ -1588,6 +1307,7 @@ mod tests {
             name: name.to_string(),
             five_hour_pct: None,
             weekly_pct: None,
+            monthly_pct: None,
             balance: Some(balance),
             balance_currency: Some("CNY".to_string()),
             balance_pct: Some(pct),
@@ -1757,100 +1477,61 @@ mod tests {
         assert_eq!(all_expired, Some((WidgetMetric::FiveHour, 5.0)));
     }
 
-    // ---- detect_dock_edge（任务书 1c）----
+    // ---- Edge reach is tied to the compact body, not HWND padding. ----
+    fn ball_edge(bounds: Rect, area: Rect) -> Option<&'static str> {
+        interaction::drag_edge(bounds, area, storage::WidgetMode::Ball, true)
+    }
 
     #[test]
     fn dock_edge_left_and_right_within_threshold() {
-        // 1080p 工作区，窗口 96 宽：距左缘 12 内 → left；距右缘 12 内 → right
-        assert_eq!(
-            detect_dock_edge((0.0, 100.0, 96.0, 96.0), (0.0, 0.0, 1920.0, 1040.0)),
-            Some("left")
-        );
-        assert_eq!(
-            detect_dock_edge((12.0, 100.0, 96.0, 96.0), (0.0, 0.0, 1920.0, 1040.0)),
-            Some("left")
-        );
-        assert_eq!(
-            detect_dock_edge((1812.0, 100.0, 96.0, 96.0), (0.0, 0.0, 1920.0, 1040.0)),
-            Some("right")
-        );
-        assert_eq!(
-            detect_dock_edge((1824.0, 100.0, 96.0, 96.0), (0.0, 0.0, 1920.0, 1040.0)),
-            Some("right")
-        );
+        let area = (0.0, 0.0, 1920.0, 1040.0);
+        // At 46 logical pixels from the center there is a 10px gap to the body.
+        for x in [-2.0, -6.0, -46.0] {
+            assert_eq!(ball_edge((x, 100.0, 96.0, 96.0), area), Some("left"));
+            assert_eq!(
+                ball_edge((1824.0 - x, 100.0, 96.0, 96.0), area),
+                Some("right")
+            );
+        }
     }
 
     #[test]
     fn dock_edge_boundary_at_threshold() {
-        // 恰好 12（含端点算贴边）与 12.1（超出不算）
-        assert_eq!(
-            detect_dock_edge((12.0, 100.0, 96.0, 96.0), (0.0, 0.0, 1920.0, 1040.0)),
-            Some("left")
-        );
-        assert_eq!(
-            detect_dock_edge((12.1, 100.0, 96.0, 96.0), (0.0, 0.0, 1920.0, 1040.0)),
-            None
-        );
-        // 右缘：右距 12 恰好命中 / 12.1 不命中
-        let right_at = 1920.0 - 96.0 - 12.0;
-        assert_eq!(
-            detect_dock_edge((right_at, 100.0, 96.0, 96.0), (0.0, 0.0, 1920.0, 1040.0)),
-            Some("right")
-        );
-        assert_eq!(
-            detect_dock_edge(
-                (right_at - 0.1, 100.0, 96.0, 96.0),
-                (0.0, 0.0, 1920.0, 1040.0)
-            ),
-            None
-        );
+        let area = (0.0, 0.0, 1920.0, 1040.0);
+        for (x, edge) in [
+            (-2.0, Some("left")),
+            (-1.9, None),
+            (1826.0, Some("right")),
+            (1825.9, None),
+        ] {
+            assert_eq!(ball_edge((x, 100.0, 96.0, 96.0), area), edge);
+        }
     }
 
     #[test]
     fn dock_edge_slight_overshoot_still_docks() {
-        // 拖拽略越出边缘（Windows 允许部分出屏）：负距离在容差内仍判贴边
-        assert_eq!(
-            detect_dock_edge((-6.0, 100.0, 96.0, 96.0), (0.0, 0.0, 1920.0, 1040.0)),
-            Some("left")
-        );
-        // 右缘越出 6px：窗口右缘 1926 = x(1830) + 宽(96)
-        assert_eq!(
-            detect_dock_edge((1830.0, 100.0, 96.0, 96.0), (0.0, 0.0, 1920.0, 1040.0)),
-            Some("right")
-        );
-        // 越出超过阈值也算贴边（2026-10-02 修）：用户按住球往边上顶，窗口随抓点越出屏幕
-        // 最多一个球宽，只认 ±12 会让「推到最边」永远判不到（实机复现越出 46px）
-        // 左缘越出 46px（抓球心推到极左的实测值）
-        assert_eq!(
-            detect_dock_edge((-46.0, 100.0, 96.0, 96.0), (0.0, 0.0, 1920.0, 1040.0)),
-            Some("left")
-        );
-        // 右缘越出 46px：窗口右缘 1966 = x(1870) + 宽(96)
-        assert_eq!(
-            detect_dock_edge((1870.0, 100.0, 96.0, 96.0), (0.0, 0.0, 1920.0, 1040.0)),
-            Some("right")
-        );
-        // 整个窗口都被推出屏幕（越出 600px）仍算贴边：吸附回来反而把球拉回可见区
-        assert_eq!(
-            detect_dock_edge((-600.0, 100.0, 96.0, 96.0), (0.0, 0.0, 1920.0, 1040.0)),
-            Some("left")
-        );
-        // 但停在屏中间不算（离边 400px 的自由位）
-        assert_eq!(
-            detect_dock_edge((400.0, 100.0, 96.0, 96.0), (0.0, 0.0, 1920.0, 1040.0)),
-            None
-        );
+        let area = (0.0, 0.0, 1920.0, 1040.0);
+        for overshoot in [6.0, 46.0, 600.0] {
+            assert_eq!(
+                ball_edge((-overshoot, 100.0, 96.0, 96.0), area),
+                Some("left")
+            );
+            assert_eq!(
+                ball_edge((1824.0 + overshoot, 100.0, 96.0, 96.0), area),
+                Some("right")
+            );
+        }
+        assert_eq!(ball_edge((400.0, 100.0, 96.0, 96.0), area), None);
     }
 
     #[test]
     fn dock_edge_free_position_returns_none() {
         assert_eq!(
-            detect_dock_edge((400.0, 300.0, 96.0, 96.0), (0.0, 0.0, 1920.0, 1040.0)),
+            ball_edge((400.0, 300.0, 96.0, 96.0), (0.0, 0.0, 1920.0, 1040.0)),
             None
         );
-        // 带负坐标的多显示器工作区（副屏在左）
         assert_eq!(
-            detect_dock_edge((-1910.0, 0.0, 96.0, 96.0), (-1920.0, 0.0, 1920.0, 1040.0)),
+            ball_edge((-1922.0, 0.0, 96.0, 96.0), (-1920.0, 0.0, 1920.0, 1040.0)),
             Some("left")
         );
     }
@@ -1866,13 +1547,13 @@ mod tests {
                 1920.0 / scale,
                 1032.0 / scale,
             );
-            let at = (area.0 + 330.0, area.1 + DOCK_EDGE_THRESHOLD);
+            let at = (area.0 + 330.0, area.1);
             assert_eq!(
-                detect_dock_edge((at.0, at.1, 192.0, 40.0), area),
+                interaction::drag_edge((at.0, at.1, 192.0, 40.0), area, mode, true),
                 Some("top")
             );
             assert_eq!(
-                detect_dock_edge((at.0, at.1 + 0.1, 192.0, 40.0), area),
+                interaction::drag_edge((at.0, at.1 + 0.1, 192.0, 40.0), area, mode, true),
                 None
             );
             let strip = widget_rect(area, at, mode, Some("top"), false);
@@ -1999,15 +1680,9 @@ mod tests {
 
     #[test]
     fn dock_edge_both_sides_takes_closer() {
-        // 屏极窄（宽 < 窗口 + 两侧阈值）：两边都命中，取距离更近的一边
-        assert_eq!(
-            detect_dock_edge((2.0, 0.0, 96.0, 96.0), (0.0, 0.0, 100.0, 1040.0)),
-            Some("left")
-        );
-        assert_eq!(
-            detect_dock_edge((3.0, 0.0, 96.0, 96.0), (0.0, 0.0, 100.0, 1040.0)),
-            Some("right")
-        );
+        let tiny = (0.0, 0.0, 90.0, 1040.0);
+        assert_eq!(ball_edge((-4.0, 0.0, 96.0, 96.0), tiny), Some("left"));
+        assert_eq!(ball_edge((-2.0, 0.0, 96.0, 96.0), tiny), Some("right"));
     }
 
     // ---- point_in_rect（收细条前的光标复查，任务 3 交互修复）----
@@ -2030,49 +1705,27 @@ mod tests {
 
     #[test]
     fn native_hit_test_accepts_visible_surfaces_and_original_dock_only() {
-        let mode = storage::WidgetMode::Ball;
-        assert!(!widget_point_interactive(
-            mode,
-            None,
-            false,
-            (2, 2),
-            (120, 120),
-            1.25
-        ));
-        assert!(widget_point_interactive(
-            mode,
-            None,
-            false,
-            (60, 60),
-            (120, 120),
-            1.25
-        ));
-        assert!(!widget_point_interactive(
-            storage::WidgetMode::Bar,
-            None,
-            false,
-            (2, 2),
-            (240, 50),
-            1.25
-        ));
+        use interaction::Hit;
+        let ball = WidgetLayout::INITIAL;
+        assert_eq!(ball.hit((2, 2), (120, 120)), Hit::Outside);
+        assert_eq!(ball.hit((60, 60), (120, 120)), Hit::Body);
+        let bar = WidgetLayout {
+            mode: storage::WidgetMode::Bar,
+            ..ball
+        };
+        assert_eq!(bar.hit((2, 2), (240, 50)), Hit::Outside);
         for (edge, point) in [("left", (7, 55)), ("right", (213, 55)), ("top", (110, 7))] {
-            assert!(widget_point_interactive(
-                mode,
+            let (_, layout) = interaction::presentation(
+                (0.0, 0.0, 1920.0, 1040.0),
+                (400.0, 400.0),
+                ball.mode,
                 Some(edge),
-                true,
-                point,
-                (220, 135),
-                1.25
-            ));
+                Phase::Details,
+                false,
+            );
+            assert_eq!(layout.hit(point, (220, 135)), Hit::Handle);
+            assert_eq!(layout.hit((2, 2), (220, 135)), Hit::Outside);
         }
-        assert!(!widget_point_interactive(
-            mode,
-            Some("left"),
-            true,
-            (2, 2),
-            (220, 135),
-            1.25
-        ));
     }
 
     // ---- compute_widget_state（组装口径）----
@@ -2105,11 +1758,11 @@ mod tests {
             "../tests/fixtures/usages_real_sanitized.json"
         ))
         .unwrap();
-        let expected_weekly_reset = kimi
-            .weekly
+        let expected_five_reset = kimi
+            .five_hour
             .as_ref()
             .and_then(|q| q.reset_time)
-            .expect("weekly reset in the Kimi fixture")
+            .expect("5h reset in the Kimi fixture")
             .timestamp();
         let glm = kimicodebar::glm::models::parse_quota(r#"{"success":true,"code":200,"data":{"limits":[
             {"type":"CREDIT_LIMIT","unit":3,"number":5,"percentage":0,"remaining":2000,"usage":2000},
@@ -2140,7 +1793,8 @@ mod tests {
             ..Default::default()
         };
         let kimi = compute_widget_state(&panel, &settings);
-        assert_eq!(kimi.weekly_reset_at, Some(expected_weekly_reset));
+        assert_eq!(kimi.five_hour_reset_at, Some(expected_five_reset));
+        assert!(kimi.weekly_reset_at.is_none());
         assert_eq!(kimi.freshness, WidgetFreshness::Live);
         assert!(kimi.multiple_accounts);
         assert_eq!(kimi.warn_threshold_pct, 37.0);

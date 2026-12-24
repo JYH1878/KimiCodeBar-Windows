@@ -29,13 +29,13 @@ interface UsageCardProps {
   /** 卡片标题，如"7 天用量" */
   title: string;
   detail: QuotaDetail;
+  threshold: number;
 }
 
 /** 单个时间窗口的用量卡：剩余百分比为主读数，已用百分比与条形共用同一整数口径。 */
-export function UsageCard({ title, detail }: UsageCardProps) {
+export function UsageCard({ title, detail, threshold }: UsageCardProps) {
   const { t } = useTranslation();
-  // 告警判定不受显示语义影响：剩余低于 20% 整体标红
-  const low = detail.percent_remaining < 20;
+  const low = detail.percent_remaining < threshold;
   const pctRemaining = Math.min(100, Math.max(0, detail.percent_remaining));
   const roundedRemaining = Math.round(pctRemaining);
   const roundedUsed = 100 - roundedRemaining;

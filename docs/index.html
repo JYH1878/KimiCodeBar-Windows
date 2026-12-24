@@ -4,7 +4,7 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title data-i18n="pageTitle">KimiCodeBar for Windows — 系统托盘上的 Kimi Code 用量监控</title>
-    <meta name="description" data-i18n="metaDesc" content="KimiCodeBar 是 Windows 系统托盘上的 Kimi Code 用量监控工具：7 天 / 5 小时双窗口配额、加油包余额、本机 Token 消耗，托盘图标一点即见。开源免费，数据仅存本地。" />
+    <meta name="description" data-i18n="metaDesc" content="KimiCodeBar 在 Windows 托盘显示 Kimi Code 的 5 小时额度、共享月度用量、加油包余额和本地 Token 统计。免费开源，记录保存在本机。" />
     <meta property="og:title" data-i18n="ogTitle" content="KimiCodeBar for Windows — 系统托盘上的 Kimi Code 用量监控" />
     <meta property="og:description" data-i18n="ogDesc" content="Windows 系统托盘上的 Kimi Code 用量监控工具，配额一目了然。" />
     <meta property="og:image" content="screenshots/tray-detail.png" />
@@ -1213,7 +1213,7 @@
                   <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
                     <polyline points="20 6 9 17 4 12" />
                   </svg>
-                  <span data-i18n-html="heroCheck1"><b>托盘常驻</b> 7 天 / 5 小时用量，一点即见</span>
+                  <span data-i18n-html="heroCheck1"><b>托盘常驻</b> 一键查看当前套餐额度</span>
                 </li>
                 <li>
                   <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
@@ -1267,13 +1267,13 @@
             </div>
             <div class="card reveal">
               <div class="icon"><i data-lucide="gauge"></i></div>
-              <h3 data-i18n="f2T">双窗口用量</h3>
-              <p data-i18n="f2D">7 天窗口 + 5 小时窗口的已用百分比、剩余量、重置倒计时</p>
+              <h3 data-i18n="f2T">套餐额度</h3>
+              <p data-i18n="f2D">个人 Kimi 显示滚动 5 小时额度与共享月度用量。5 小时可能提前触限时，按近期速度提示剩余时间。</p>
             </div>
             <div class="card reveal">
               <div class="icon"><i data-lucide="calendar"></i></div>
               <h3 data-i18n="f3T">月度总量</h3>
-              <p data-i18n="f3D">Kimi + Code 每月总用量分列显示（设置中粘贴一次 refresh_token，插件自动续期）</p>
+              <p data-i18n="f3D">查看 Kimi 和 Code 共享的月度总量。距重置至少一天时，按剩余时间均摊日均可用量。</p>
             </div>
             <div class="card reveal">
               <div class="icon"><i data-lucide="database"></i></div>
@@ -1283,17 +1283,17 @@
             <div class="card reveal">
               <div class="icon"><i data-lucide="trending-up"></i></div>
               <h3 data-i18n="f5T">用量趋势</h3>
-              <p data-i18n="f5D">近 24 小时的 7 天与 5 小时用量曲线使用本地时间。悬停或按方向键查看采样读数。</p>
+              <p data-i18n="f5D">按本地时间查看近 24 小时各窗口的用量。悬停或按方向键查看采样读数。</p>
             </div>
             <div class="card reveal">
               <div class="icon"><i data-lucide="layout-grid"></i></div>
               <h3 data-i18n="f20T">桌面悬浮组件</h3>
-              <p data-i18n="f20D">选择 Orbit 单轨或紧凑横条。横条同时显示 5 小时与 7 天剩余额度。拖到屏幕左、右或顶部可收起，悬停展开。</p>
+              <p data-i18n="f20D">选择 Orbit 或紧凑横条，查看有效额度或余额。拖到左、右或顶部边缘可收起，悬停展开。</p>
             </div>
             <div class="card reveal">
               <div class="icon"><i data-lucide="wallet"></i></div>
               <h3 data-i18n="f6T">会员与钱包</h3>
-              <p data-i18n="f6D">会员档位（Andante / Moderato / Allegretto / Allegro）与加油包（Booster）余额、月度用量</p>
+              <p data-i18n="f6D">显示当前会员档名、加油包余额和月度使用情况。兼容新旧会员名称。</p>
             </div>
             <div class="card reveal">
               <div class="icon"><i data-lucide="key"></i></div>
@@ -1353,12 +1353,12 @@
             <div class="card reveal">
               <div class="icon"><i data-lucide="gauge"></i></div>
               <h3 data-i18n="f19T">GLM Coding Plan 额度</h3>
-              <p data-i18n="f19D">智谱 GLM Coding Plan 账号可作为新账号类型加入：填 API Key，面板独立一页显示 5 小时 / 每周额度（积分制套餐直接显示积分余量）、套餐档位与重置倒计时，低额度同样触发红色告警</p>
+              <p data-i18n="f19D">按个人或团队套餐选择对应 Key，查看 5 小时和每周积分余量、套餐档位及重置时间。</p>
             </div>
             <div class="card reveal">
               <div class="icon"><i data-lucide="layout-grid"></i></div>
               <h3 data-i18n="f21T">多账号总览</h3>
-              <p data-i18n="f21D">面板第一页「总览」一屏看全所有账号：Kimi / GLM 各显示 5 小时 / 7 天迷你进度条（已用、剩余、重置倒计时），DeepSeek 显示总余额，低额度整行标红；点任意一行直达该账号详情页，极简模式自动精简为一行关键数字</p>
+              <p data-i18n="f21D">总览按账号显示当前套餐的剩余额度和重置时间，DeepSeek 显示人民币余额。低额标红，点击账号查看详情。</p>
             </div>
             <div class="card reveal">
               <div class="icon"><i data-lucide="shield-check"></i></div>
@@ -1455,7 +1455,7 @@
             </div>
             <div class="card reveal">
               <h3><span class="q">Q</span><span data-i18n="faq2Q">会员档位 Andante / Moderato / Allegretto / Allegro 是什么？</span></h3>
-              <p data-i18n="faq2A">Kimi 会员等级的官方命名（音乐速度记号，由慢到快对应由低到高）。工具按 API 返回原样显示；加油包（Booster）是按量付费钱包，订阅额度用完后可用预存余额继续按量使用。</p>
+              <p data-i18n="faq2A">这些是 Kimi 的老套餐名称。工具优先采用订阅返回的正式档名，新老个人套餐都没有周限额。</p>
             </div>
             <div class="card reveal">
               <h3><span class="q">Q</span><span data-i18n="faq3Q">断网了会怎样？</span></h3>
@@ -1602,7 +1602,7 @@
         var I18N = {
           zh: {
             pageTitle: 'KimiCodeBar for Windows — 系统托盘上的 Kimi Code 用量监控',
-            metaDesc: 'KimiCodeBar 是 Windows 系统托盘上的 Kimi Code 用量监控工具：7 天 / 5 小时双窗口配额、加油包余额、本机 Token 消耗，托盘图标一点即见。开源免费，数据仅存本地。',
+            metaDesc: 'KimiCodeBar 在 Windows 托盘显示 Kimi Code 的 5 小时额度、共享月度用量、加油包余额和本地 Token 统计。免费开源，记录保存在本机。',
             ogTitle: 'KimiCodeBar for Windows — 系统托盘上的 Kimi Code 用量监控',
             ogDesc: 'Windows 系统托盘上的 Kimi Code 用量监控工具，配额一目了然。',
             langSwitchAria: '切换语言',
@@ -1616,7 +1616,7 @@
             heroPillNote: '非官方产品',
             heroHeading: '✨免费开源<br><span class="grad">Kimi Code 用量监控</span>',
             heroSub: '基于 Tauri 2 + Rust + React 构建：安装包不到 5&nbsp;MB，运行内存约 10–20&nbsp;MB。<br>静默驻留系统托盘，左键一点看额度，快烧完了变红提醒你。',
-            heroCheck1: '<b>托盘常驻</b> 7 天 / 5 小时用量，一点即见',
+            heroCheck1: '<b>托盘常驻</b> 一键查看当前套餐额度',
             heroCheck2: '<b>低额度预警</b> 图标变红 + 系统通知',
             downloadWindows: 'Windows 版',
             downloadWindowsNote: '由 @JYH1878 维护',
@@ -1628,16 +1628,16 @@
             featuresDesc: '静默常驻 Windows 系统托盘，不占任务栏、不打断工作流，需要时一眼可见。',
             f1T: '系统托盘常驻',
             f1D: '左键弹出用量面板（自动定位到托盘图标上方，失焦收起）；右键菜单：刷新 / 设置 / 退出',
-            f2T: '双窗口用量',
-            f2D: '7 天窗口 + 5 小时窗口的已用百分比、剩余量、重置倒计时',
+            f2T: '套餐额度',
+            f2D: '个人 Kimi 显示滚动 5 小时额度与共享月度用量。5 小时可能提前触限时，按近期速度提示剩余时间。',
             f3T: '月度总量',
-            f3D: 'Kimi + Code 每月总用量分列显示（设置中粘贴一次 refresh_token，插件自动续期）',
+            f3D: '查看 Kimi 和 Code 共享的月度总量。距重置至少一天时，按剩余时间均摊日均可用量。',
             f4T: '本地消耗统计',
             f4D: '扫描本地 wire.jsonl 会话日志，按天统计 token 消耗（今日/昨日 + 近 7 天柱状图 + 今日分模型占比 + 近 10 分钟输出速率 + 缓存命中率），不依赖 API；多账号各自独立统计，并接入 Claude Code / Codex / OpenCode / ZCode 本地日志（按 API key 归属到已登记账号）；同一账号的多把 key 可登记「额外 Key」汇总归属，key 只在内存比对、不落盘不联网；并自动发现本机 WSL 发行版内的 Kimi Code home（读注册表发行版名，按同规则凭证归属，无需设置）；GLM 账号同口径（自定义 provider 与 ZCode 的 key 匹配归属，升级自动重扫归位历史）',
             f5T: '用量趋势',
-            f5D: '近 24 小时的 7 天与 5 小时用量曲线使用本地时间。悬停或按方向键查看采样读数。',
+            f5D: '按本地时间查看近 24 小时各窗口的用量。悬停或按方向键查看采样读数。',
             f6T: '会员与钱包',
-            f6D: '会员档位（Andante / Moderato / Allegretto / Allegro）与加油包（Booster）余额、月度用量',
+            f6D: '显示当前会员档名、加油包余额和月度使用情况。兼容新旧会员名称。',
             f7T: '双模式登录',
             f7D: 'API Key 存入 Windows 凭据管理器；或 OAuth 设备码流程浏览器一键授权、自动续期',
             f8T: '自动刷新',
@@ -1663,11 +1663,11 @@
             f18T: 'DeepSeek 余额',
             f18D: '使用 DeepSeek API Key 添加账号。余额和告警线统一使用人民币。有效人民币余额低于告警线时触发金额告警。',
             f19T: 'GLM Coding Plan 额度',
-            f19D: '智谱 GLM Coding Plan 账号可作为新账号类型加入：填 API Key，面板独立一页显示 5 小时 / 每周额度（积分制套餐直接显示积分余量）、套餐档位与重置倒计时，低额度同样触发红色告警',
+            f19D: '按个人或团队套餐选择对应 Key，查看 5 小时和每周积分余量、套餐档位及重置时间。',
             f20T: '桌面悬浮组件',
-            f20D: '选择 Orbit 单轨或紧凑横条。横条同时显示 5 小时与 7 天剩余额度。拖到屏幕左、右或顶部可收起，悬停展开。',
+            f20D: '选择 Orbit 或紧凑横条，查看有效额度或余额。拖到左、右或顶部边缘可收起，悬停展开。',
             f21T: '多账号总览',
-            f21D: '面板第一页「总览」一屏看全所有账号：Kimi / GLM 各显示 5 小时 / 7 天迷你进度条（已用、剩余、重置倒计时），DeepSeek 显示总余额，低额度整行标红；点任意一行直达该账号详情页，极简模式自动精简为一行关键数字',
+            f21D: '总览按账号显示当前套餐的剩余额度和重置时间，DeepSeek 显示人民币余额。低额标红，点击账号查看详情。',
             shotsTag: 'Screenshots',
             shotsTitle: '界面预览',
             shotsDesc: '查看用量详情、账号总览和悬浮组件设置。',
@@ -1695,7 +1695,7 @@
             faq1Q: '「sk-kimi-」Key 和开放平台的「sk-」Key 是一回事吗？',
             faq1A: '不是。Kimi Code（kimi.com/code/console）的 Key 以 sk-kimi- 开头；开放平台（platform.moonshot.cn）的 sk- Key 用于通用大模型 API，两者不互通。本工具只接受 sk-kimi- Key（设置页会校验并提示）。',
             faq2Q: '会员档位 Andante / Moderato / Allegretto / Allegro 是什么？',
-            faq2A: 'Kimi 会员等级的官方命名（音乐速度记号，由慢到快对应由低到高）。工具按 API 返回原样显示；加油包（Booster）是按量付费钱包，订阅额度用完后可用预存余额继续按量使用。',
+            faq2A: '这些是 Kimi 的老套餐名称。工具优先采用订阅返回的正式档名，新老个人套餐都没有周限额。',
             faq3Q: '断网了会怎样？',
             faq3A: '面板照常展示最近一次成功查询的缓存数据，顶部出现提示横幅，不会报错或崩溃；网络恢复后自动刷新。',
             faq4Q: '我的数据会被上传到别处吗？',
@@ -1721,7 +1721,7 @@
           },
           en: {
             pageTitle: 'KimiCodeBar for Windows — Kimi Code usage monitor in your system tray',
-            metaDesc: 'KimiCodeBar is a Windows system tray monitor for Kimi Code usage: 7-day / 5-hour quota windows, Booster balance and local token consumption at a glance. Free, open source, data stays on your machine.',
+            metaDesc: 'KimiCodeBar shows Kimi Code 5-hour limits, shared monthly usage, Booster balances and local token stats in the Windows tray. Free and open source.',
             ogTitle: 'KimiCodeBar for Windows — Kimi Code usage monitor in your system tray',
             ogDesc: 'A Windows system tray monitor for Kimi Code. See your quota at a glance.',
             langSwitchAria: 'Switch language',
@@ -1735,7 +1735,7 @@
             heroPillNote: 'not an official product',
             heroHeading: '✨ Free & Open Source<br><span class="grad">Kimi Code Usage Monitor</span>',
             heroSub: 'Built with Tauri 2 + Rust + React: installer under 5&nbsp;MB, ~10–20&nbsp;MB RAM in daily use.<br>Lives quietly in the system tray; one left-click shows your quota, and it turns red before you run out.',
-            heroCheck1: '<b>Lives in the tray</b> 7-day / 5-hour usage at a glance',
+            heroCheck1: '<b>Lives in the tray</b> Check your plan limits in one click',
             heroCheck2: '<b>Low-quota alerts</b> red tray icon + system notification',
             downloadWindows: 'Windows',
             downloadWindowsNote: 'Maintained by @JYH1878',
@@ -1747,16 +1747,16 @@
             featuresDesc: 'Sits quietly in the Windows system tray. No taskbar clutter, no flow interruption — visible when you need it.',
             f1T: 'System Tray Resident',
             f1D: 'Left-click pops up the usage panel above the tray icon, auto-hides on focus loss; right-click menu: Refresh / Settings / Exit',
-            f2T: 'Dual Quota Windows',
-            f2D: 'Used percentage, remaining amount and reset countdown for both the 7-day and 5-hour rolling windows',
+            f2T: 'Plan limits',
+            f2D: 'Track the rolling 5-hour window and shared monthly allowance on personal Kimi plans. A short-term estimate warns if usage may hit the 5-hour limit early.',
             f3T: 'Monthly Totals',
-            f3D: 'Combined Kimi + Code monthly usage from the web console (paste the refresh_token once in Settings; the app renews it automatically)',
+            f3D: 'See the monthly allowance shared by Kimi and Code. With at least a day left, see a daily budget based on the time to reset.',
             f4T: 'Local Token Stats',
             f4D: 'Scans local wire.jsonl session logs for per-day token consumption — today/yesterday, 7-day bar chart, per-model breakdown, 10-minute output rate, plus daily cache-hit-rate. No API needed; tracked per account, plus Claude Code / Codex / OpenCode / ZCode local logs (attributed to registered accounts by API key); multiple keys of one account can be registered as "extra keys" to aggregate usage — matched in memory only, never persisted or sent anywhere; also auto-discovers Kimi Code homes inside local WSL distros (reads distro names from the registry, same credential attribution, no setup needed); GLM accounts get the same treatment (keys from custom providers and ZCode matched to the registered GLM key, one-time rescan on upgrade backfills history)',
             f5T: 'Usage Trends',
-            f5D: 'See the last 24 hours of 7-day and 5-hour quota usage in local time. Hover or use the arrow keys to inspect samples.',
+            f5D: 'Review 24 hours of recorded usage in local time. Hover or use the arrow keys to inspect samples.',
             f6T: 'Membership & Wallet',
-            f6D: 'Membership tier (Andante / Moderato / Allegretto / Allegro) plus Booster wallet balance and monthly usage',
+            f6D: 'See your plan name, Booster balance and monthly spending. Both current and legacy plan names are supported.',
             f7T: 'Two Sign-in Methods',
             f7D: 'API Key stored in Windows Credential Manager, or OAuth device flow with one-click browser authorization and auto token refresh',
             f8T: 'Auto Refresh',
@@ -1782,11 +1782,11 @@
             f18T: 'DeepSeek Balance',
             f18D: 'Add an account with a DeepSeek API key. Balances and alert thresholds use CNY. A valid CNY balance below the threshold triggers an amount alert.',
             f19T: 'GLM Coding Plan Quota',
-            f19D: 'Zhipu GLM Coding Plan accounts join as a new account type: paste an API key to get a dedicated panel page with 5-hour / weekly quota windows (credit-based plans show real credit balances), plan tier and reset countdown — low remaining triggers the same red alert',
+            f19D: 'Choose the key for your personal or team plan to see 5-hour and weekly allowances, plan tier and reset times.',
             f20T: 'Floating Widget',
-            f20D: 'Choose the single-rail Orbit or a compact bar. The bar shows both 5-hour and 7-day remaining quotas. Drag it to the left, right, or top screen edge to collapse it, then hover to expand.',
+            f20D: 'Choose Orbit or a compact bar to show available quotas or the account balance. Dock at the left, right or top edge and hover to expand.',
             f21T: 'Multi-Account Overview',
-            f21D: 'The panel opens on an Overview page that shows every account at a glance: Kimi / GLM get 5-hour / 7-day mini progress bars (used, remaining, reset countdown), DeepSeek shows its total balance, low-quota rows are highlighted in red; click any row to jump to that account page, and minimal mode collapses it to one line of key numbers per account',
+            f21D: 'Overview shows remaining quotas and reset times, or the DeepSeek balance in CNY. Low accounts appear in red. Select an account for details.',
             shotsTag: 'Screenshots',
             shotsTitle: 'Screenshots',
             shotsDesc: 'Usage details, account overview, and floating widget settings.',
@@ -1814,7 +1814,7 @@
             faq1Q: 'Is a "sk-kimi-" key the same as an "sk-" key from the open platform?',
             faq1A: 'No. Kimi Code keys (kimi.com/code/console) start with sk-kimi-; the open platform (platform.moonshot.cn) issues sk- keys for the general LLM API. They are not interchangeable. This app only accepts sk-kimi- keys (validated in Settings).',
             faq2Q: 'What are the Andante / Moderato / Allegretto / Allegro tiers?',
-            faq2A: "Kimi's official membership tier names (musical tempos, slowest to fastest = lowest to highest), shown as returned by the API. Booster is the pay-as-you-go wallet: when your subscription quota runs out, a prepaid balance keeps you going.",
+            faq2A: "These are legacy Kimi plan names. The app prefers the official subscription title. Current and legacy personal plans both have no weekly limit.",
             faq3Q: 'What happens offline?',
             faq3A: 'The panel shows the last cached result with a non-blocking banner — no errors, no crashes. It refreshes automatically once the network is back.',
             faq4Q: 'Is my data uploaded anywhere?',

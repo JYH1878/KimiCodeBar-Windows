@@ -22,12 +22,12 @@ export function formatTokens(n: number): string {
 
 /**
  * 本地 token 数的展示文案（实测零规则）：只有这轮扫描覆盖完整（measured=true）时
- * 0 才是「确实没用」；覆盖不完整时账本只是下界——大于 0 写成「≥N」，等于 0 写「—」。
+ * 0 才是「确实没用」；覆盖不完整时保留已知数值，等于 0 写「—」。
  * measured 缺省 / null（旧版本后端，或还没完成过扫描）保持原样显示。
  */
 export function localTokensText(tokens: number, measured: boolean | null | undefined, ambiguous = false): string {
   if (ambiguous) return tokens > 0 ? `≈${formatTokens(tokens)}` : "—";
-  if (measured === false) return tokens > 0 ? `≥${formatTokens(tokens)}` : "—";
+  if (measured === false && tokens === 0) return "—";
   return formatTokens(tokens);
 }
 
@@ -42,7 +42,7 @@ const MODEL_DISPLAY: Record<string, string> = {
 
 /** 模型名取斜杠后短名（"kimi-code/k3" → "k3"），再查展示名映射；
  * 未收录的按 deepseek 前缀规则处理（品牌名首字母大写），其余原样返回 */
-function shortModelName(model: string): string {
+export function shortModelName(model: string): string {
   const idx = model.lastIndexOf("/");
   const short = idx >= 0 ? model.slice(idx + 1) : model;
   const mapped = MODEL_DISPLAY[short];
@@ -52,9 +52,11 @@ function shortModelName(model: string): string {
   return short;
 }
 
+export type PanelUsage = LocalUsageStats & { preview?: boolean };
+
 interface LocalUsageCardProps {
-  /** 本地统计；null = 尚未加载（不渲染，避免卡片跳动） */
-  stats: LocalUsageStats | null;
+  /** null 等待首次扫描，undefined 表示请求失败。 */
+  stats: PanelUsage | null | undefined;
   /** 该账号的历史采样点（算「今日已用占周配额」用）；null/缺省 = 未加载或无历史 */
   history?: HistoryPoint[] | null;
 }
@@ -69,6 +71,7 @@ interface LocalUsageCardProps {
  * 返回未取整的百分数（展示层负责 1 位小数），不封顶。
  */
 export function todayWeeklyQuotaPct(points: HistoryPoint[], now: Date = new Date()): number | null {
+  if (!points.length || points.reduce((last, point) => point.t >= last.t ? point : last).weekly == null) return null;
   const valid = points
     .filter((p): p is HistoryPoint & { weekly: number } => p.weekly !== null && p.weekly !== undefined)
     .sort((a, b) => a.t - b.t);
@@ -90,11 +93,23 @@ export function todayWeeklyQuotaPct(points: HistoryPoint[], now: Date = new Date
  * + 近 10 分钟输出速率一行小字（嵌套 step.end 采样聚合；无数据不渲染）。
  * + 今日缓存命中率一行小字（今日行后，缓存读 / 输入总量，Kimi wire 与
  *   ZCode（GLM）通道参与；无输入不渲染）+ 近 7 天柱悬停提示追加命中率（当日无输入不追加）
- * last_scan_at 为空（从未扫描）时整卡不渲染。
+ * 初次扫描时优先显示上次已入账的数据，未确认的零值仍显示「—」。
  */
 export function LocalUsageCard({ stats, history }: LocalUsageCardProps) {
   const { t } = useTranslation();
-  if (stats === null || stats.last_scan_at === null) return null;
+  if (!stats || (!stats.preview && stats.last_scan_at === null)) {
+    return (
+      <div className="pcard local-usage-card" aria-busy={stats === null}>
+        <div className="usage-head">
+          <span className="usage-title">{t("localUsage.title")}</span>
+          <span className="local-yesterday" role="status">
+            {t(stats === null ? "localUsage.scanning" : "localUsage.unavailable")}
+          </span>
+        </div>
+      </div>
+    );
+  }
+  const measured = stats.preview ? false : stats.measured;
 
   // 近 7 天（升序，末位今日）；不足 7 天时左侧补零值占位，保持 7 根柱对齐
   const days: DailyUsage[] = stats.daily.slice(-7);
@@ -116,17 +131,21 @@ export function LocalUsageCard({ stats, history }: LocalUsageCardProps) {
   const quotaPct = history ? todayWeeklyQuotaPct(history) : null;
 
   return (
-    <div className="pcard local-usage-card">
+    <div className="pcard local-usage-card" aria-busy={!!stats.preview}>
       <div className="usage-head">
         <span className="usage-title">{t("localUsage.title")}</span>
+        {stats.preview && <span className="local-today-label" role="status">{t("localUsage.scanning")}</span>}
+        {!stats.preview && stats.measured === false && <span className="local-usage-warning" role="img" tabIndex={0}
+          aria-label={t(stats.ambiguous_pairing ? "localUsage.pairingHint" : "localUsage.partialHint")}
+          title={t(stats.ambiguous_pairing ? "localUsage.pairingHint" : "localUsage.partialHint")}>ⓘ</span>}
         <span className="local-yesterday">
           {t("localUsage.yesterday", {
-            tokens: localTokensText(stats.yesterday_tokens, stats.measured, stats.ambiguous_pairing),
+            tokens: localTokensText(stats.yesterday_tokens, measured, stats.ambiguous_pairing),
           })}
         </span>
       </div>
       <div className="local-today-row">
-        <span className="local-tokens" title={stats.today_tokens > 0 ? String(stats.today_tokens) : undefined}>{localTokensText(stats.today_tokens, stats.measured, stats.ambiguous_pairing)}</span>
+        <span className="local-tokens" title={stats.today_tokens > 0 ? String(stats.today_tokens) : undefined}>{localTokensText(stats.today_tokens, measured, stats.ambiguous_pairing)}</span>
         <span className="local-today-label">{t("localUsage.today")}</span>
         {quotaPct !== null && (
           <span className="local-today-quota">
@@ -134,8 +153,6 @@ export function LocalUsageCard({ stats, history }: LocalUsageCardProps) {
           </span>
         )}
       </div>
-      {/* 这轮有本地来源没读到：数字只是下界，明说而不是让人把偏小的数当真 */}
-      {stats.measured === false && <p className="local-models">{t(stats.ambiguous_pairing ? "localUsage.pairingHint" : "localUsage.partialHint")}</p>}
       {stats.today_cache_hit_rate !== null && stats.today_cache_hit_rate !== undefined && (
         <p className="local-models">
           {t("localUsage.todayCacheHitRate", {
@@ -163,7 +180,7 @@ export function LocalUsageCard({ stats, history }: LocalUsageCardProps) {
               height={h}
               rx={3}
             >
-              <title>{`${d.date}: ${localTokensText(d.tokens, stats.measured, stats.ambiguous_pairing)}${d.tokens > 0 ? ` (${d.tokens})` : ""}${d.cache_hit_rate !== null && d.cache_hit_rate !== undefined ? ` · ${t("localUsage.cacheHitRateShort", { pct: (d.cache_hit_rate * 100).toFixed(1) })}` : ""}`}</title>
+              <title>{`${d.date}: ${localTokensText(d.tokens, measured, stats.ambiguous_pairing)}${d.tokens > 0 ? ` (${d.tokens})` : ""}${d.cache_hit_rate !== null && d.cache_hit_rate !== undefined ? ` · ${t("localUsage.cacheHitRateShort", { pct: (d.cache_hit_rate * 100).toFixed(1) })}` : ""}`}</title>
             </rect>
           );
         })}

@@ -38,6 +38,7 @@ fn monthly_info_serializes_snake_case_and_skips_none() {
         total_pct: 16.12,
         kimi_pct: 11.12,
         code_pct: 5.0,
+        breakdown_unavailable: false,
         reset_time: None,
     };
     let json = serde_json::to_string(&m).unwrap();

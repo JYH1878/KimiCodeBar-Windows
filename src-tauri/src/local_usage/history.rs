@@ -188,7 +188,7 @@ fn open(state_path: &Path) -> rusqlite::Result<Connection> {
     Ok(db)
 }
 
-fn reader(state_path: &Path) -> rusqlite::Result<Option<Connection>> {
+pub(super) fn reader(state_path: &Path) -> rusqlite::Result<Option<Connection>> {
     let path = path_for(state_path);
     if matches!(path.try_exists(), Ok(false)) {
         return Ok(None);
@@ -225,6 +225,11 @@ fn integer(value: u64) -> rusqlite::Result<i64> {
     i64::try_from(value).map_err(|_| rusqlite::Error::InvalidQuery)
 }
 
+// With LIMIT 2 SQLite can prefer the (source,id) primary key, scanning all
+// Kimi rows for each replayed event. The partial index exists since schema 6.
+const COPY_CANDIDATES: &str = "SELECT id,file_alias FROM usage INDEXED BY usage_copy_proof
+    WHERE source=?1 AND copy_proof=?2 LIMIT 2";
+
 fn write<Tz: TimeZone>(tx: &Transaction<'_>, changes: &[Change], tz: &Tz) -> rusqlite::Result<()>
 where
     Tz::Offset: std::fmt::Display,
@@ -250,9 +255,7 @@ where
         "INSERT INTO identity_evidence VALUES (?1,?2,?3) ON CONFLICT(kind,id)
          DO UPDATE SET data=excluded.data",
     )?;
-    let mut proof_candidates = tx.prepare_cached(
-        "SELECT id,file_alias FROM usage WHERE source=?1 AND copy_proof=?2 LIMIT 2",
-    )?;
+    let mut proof_candidates = tx.prepare_cached(COPY_CANDIDATES)?;
     let mut new_proofs = std::collections::HashSet::new();
     for change in changes {
         match change {
@@ -443,6 +446,22 @@ fn load_buckets(db: &Connection, state: &mut ScanState, today: NaiveDate) -> rus
         };
     }
     let cutoff = today - chrono::Duration::days(super::BY_DATE_RETENTION_DAYS);
+    load_daily(db, state, cutoff)?;
+    let mut totals = db.prepare(
+        "SELECT account,n,(SELECT max(time) FROM usage WHERE account=account_count.account)
+         FROM account_count WHERE n>0",
+    )?;
+    let mut rows = totals.query([])?;
+    while let Some(row) = rows.next()? {
+        let account: String = row.get(0)?;
+        let bucket = state.buckets.entry(account).or_default();
+        bucket.events = row.get::<_, i64>(1)? as u64;
+        bucket.last_event_at = row.get(2)?;
+    }
+    Ok(())
+}
+
+fn load_daily(db: &Connection, state: &mut ScanState, cutoff: NaiveDate) -> rusqlite::Result<()> {
     let mut grouped = db.prepare(
         "SELECT account,day,model,sum(tokens),sum(rate_input),sum(rate_cache)
          FROM usage WHERE day >= ?1 AND account<>'' GROUP BY account,day,model",
@@ -465,18 +484,56 @@ fn load_buckets(db: &Connection, state: &mut ScanState, today: NaiveDate) -> rus
             .or_default()
             .insert(model, tokens);
     }
-    let mut totals = db.prepare(
-        "SELECT account,n,(SELECT max(time) FROM usage WHERE account=account_count.account)
-         FROM account_count WHERE n>0",
-    )?;
-    let mut rows = totals.query([])?;
-    while let Some(row) = rows.next()? {
-        let account: String = row.get(0)?;
-        let bucket = state.buckets.entry(account).or_default();
-        bucket.events = row.get::<_, i64>(1)? as u64;
-        bucket.last_event_at = row.get(2)?;
-    }
     Ok(())
+}
+
+/// Startup only. Do not use the versioned cursor file, advance cursors, or
+/// populate SCAN_CACHE: the scanner still needs to validate the sources.
+pub fn preview(accounts: Vec<String>) -> std::collections::HashMap<String, super::LocalUsageStats> {
+    if accounts.is_empty() || super::latest_view().is_some() {
+        return Default::default();
+    }
+    let now = chrono::Local::now();
+    let mut stats = preview_at(
+        &super::state_file_path(),
+        accounts,
+        now.date_naive(),
+        now.timestamp_millis(),
+    )
+    .unwrap_or_default();
+    if let Some(target) = super::resolve_secondary_model() {
+        for row in stats.values_mut() {
+            super::fold_secondary_model(&mut row.by_model, &target);
+        }
+    }
+    stats
+}
+
+fn preview_at(
+    path: &Path,
+    accounts: Vec<String>,
+    today: NaiveDate,
+    now_ms: i64,
+) -> rusqlite::Result<std::collections::HashMap<String, super::LocalUsageStats>> {
+    let Some(db) = reader(path)? else {
+        return Ok(Default::default());
+    };
+    db.busy_timeout(std::time::Duration::ZERO)?;
+    let mut state = ScanState::default();
+    load_daily(
+        &db,
+        &mut state,
+        today - chrono::Duration::days(super::DAILY_DAYS - 1),
+    )?;
+    drop(db);
+    Ok(accounts
+        .into_iter()
+        .filter_map(|account| {
+            let mut stats = state.buckets.get(&account)?.finish(today, None, now_ms);
+            stats.measured = Some(false);
+            Some((account, stats))
+        })
+        .collect())
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -527,6 +584,7 @@ pub(super) fn erase_account(state_path: &Path, account: &str) -> rusqlite::Resul
     }
     let mut db = open(state_path)?;
     let tx = db.transaction()?;
+    super::zcode_attribution::forget_account(&tx, account)?;
     let changed = tx.execute(
         "UPDATE usage SET account='',session=NULL,parent=NULL,workflow=NULL,time=0,day='',model='',
             tokens=0,input=NULL,output=NULL,cache=NULL,rate_input=0,rate_cache=0 WHERE account=?1",
@@ -563,6 +621,114 @@ pub fn size() -> Option<u64> {
 
 pub fn query(filter: HistoryFilter) -> Result<HistoryPage, String> {
     query_at(&super::state_file_path(), filter).map_err(|_| "local_history_unavailable".to_owned())
+}
+
+#[derive(Debug, Serialize)]
+pub struct RecentUsage {
+    source: String,
+    account: String,
+    model: String,
+    today: u64,
+    yesterday: u64,
+    week: u64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RecentUsageSnapshot {
+    measured: bool,
+    rows: Vec<RecentUsage>,
+}
+
+pub fn recent() -> Result<RecentUsageSnapshot, String> {
+    let today = chrono::Local::now().date_naive();
+    let measured = super::cache_guard().as_ref().is_some_and(|(_, view)| {
+        super::coverage_of(view.health.state) == Some(true)
+            && view.health.unassigned.period_end_date == today.to_string()
+    });
+    let read = || {
+        let Some(db) = reader(&super::state_file_path())? else {
+            return Ok(RecentUsageSnapshot {
+                measured,
+                rows: Vec::new(),
+            });
+        };
+        recent_at(&db, today).map(|rows| RecentUsageSnapshot { measured, rows })
+    };
+    read().map_err(|_| "local_history_unavailable".to_owned())
+}
+
+fn recent_at(db: &Connection, today: NaiveDate) -> rusqlite::Result<Vec<RecentUsage>> {
+    let yesterday = today - chrono::Duration::days(1);
+    let start = today - chrono::Duration::days(6);
+    let mut stmt = db.prepare(
+        "SELECT source, coalesce(nullif(account,''),?4), model,
+           sum(CASE WHEN day=?2 THEN tokens ELSE 0 END),
+           sum(CASE WHEN day=?3 THEN tokens ELSE 0 END), sum(tokens)
+         FROM usage WHERE day BETWEEN ?1 AND ?2 GROUP BY 1,2,3",
+    )?;
+    let rows = stmt.query_map(
+        rusqlite::params![
+            start.to_string(),
+            today.to_string(),
+            yesterday.to_string(),
+            super::UNASSIGNED_BUCKET
+        ],
+        |row| {
+            Ok(RecentUsage {
+                source: row.get(0)?,
+                account: row.get(1)?,
+                model: row.get(2)?,
+                today: row.get::<_, i64>(3)? as u64,
+                yesterday: row.get::<_, i64>(4)? as u64,
+                week: row.get::<_, i64>(5)? as u64,
+            })
+        },
+    )?;
+    rows.collect()
+}
+
+#[cfg(test)]
+#[test]
+fn recent_usage_groups_both_dimensions_from_the_same_ledger() {
+    let dir = std::env::temp_dir().join(format!("recent-groups-{}", uuid::Uuid::new_v4()));
+    let db = open(&dir.join("scan-state.json")).unwrap();
+    for (source, id, account, day, tokens) in [
+        ("kimi", "1", "a", "2026-12-19", 5),
+        ("codex", "1", "a", "2026-12-19", 7),
+        ("codex", "2", "unassigned", "2026-12-18", 11),
+        ("codex", "3", "b", "2026-12-13", 13),
+        ("codex", "4", "b", "2026-12-12", 17),
+        ("codex", "5", "b", "2026-12-20", 19),
+    ] {
+        db.execute(
+            "INSERT INTO usage(source,id,account,time,day,model,tokens,rate_input,rate_cache)
+            VALUES (?1,?2,?3,0,?4,'model',?5,0,0)",
+            rusqlite::params![source, id, account, day, tokens],
+        )
+        .unwrap();
+    }
+    let summary = recent_at(&db, NaiveDate::from_ymd_opt(2026, 12, 19).unwrap()).unwrap();
+    assert_eq!(summary.iter().map(|row| row.today).sum::<u64>(), 12);
+    assert_eq!(summary.iter().map(|row| row.yesterday).sum::<u64>(), 11);
+    assert_eq!(summary.iter().map(|row| row.week).sum::<u64>(), 36);
+    assert_eq!(
+        summary
+            .iter()
+            .filter(|row| row.account == "a")
+            .map(|row| row.week)
+            .sum::<u64>(),
+        12
+    );
+    assert_eq!(
+        summary
+            .iter()
+            .filter(|row| row.source == "codex")
+            .map(|row| row.week)
+            .sum::<u64>(),
+        31
+    );
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 const PAGE_SIZE: usize = 30;
@@ -649,6 +815,81 @@ pub(super) fn query_at(state_path: &Path, filter: HistoryFilter) -> rusqlite::Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_uses_committed_days_without_waiting_for_scan_or_upgrading_cursors() {
+        let dir = std::env::temp_dir().join(format!("usage-preview-{}", uuid::Uuid::new_v4()));
+        let path = dir.join("scan-state.json");
+        let today = NaiveDate::from_ymd_opt(2026, 12, 22).unwrap();
+        let read = || preview_at(&path, vec!["a".into(), "missing".into()], today, 0).unwrap();
+        assert!(read().is_empty());
+        assert!(!path_for(&path).exists());
+        let db = open(&path).unwrap();
+        let legacy = r#"{"version":17}"#;
+        std::fs::write(&path, legacy).unwrap();
+        db.execute_batch(
+            "INSERT INTO usage(source,id,account,time,day,model,tokens,rate_input,rate_cache) VALUES
+             ('kimi','1','a',0,'2026-12-21','k3',90,80,40),
+             ('kimi','2','b',0,'2026-12-22','k3',300,0,0),
+             ('kimi','3','a',0,'2026-12-15','k3',80,0,0);
+             BEGIN IMMEDIATE;
+             UPDATE usage SET tokens=1000 WHERE id='1';",
+        ).unwrap();
+        let result = read();
+        assert_eq!(result.len(), 1);
+        let stats = &result["a"];
+        assert_eq!(stats.last_scan_at, None);
+        assert_eq!(stats.measured, Some(false));
+        assert_eq!((stats.today_tokens, stats.yesterday_tokens), (0, 90));
+        assert_eq!(stats.daily.len(), 7);
+        assert_eq!(stats.daily[5].cache_hit_rate, Some(0.5));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), legacy);
+        db.execute_batch("ROLLBACK; BEGIN EXCLUSIVE;").unwrap();
+        assert!(preview_at(&path, vec!["a".into()], today, 0).is_err());
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn replay_seeks_both_source_and_proof_even_with_limit_two() {
+        let dir = std::env::temp_dir().join(format!("proof-seek-{}", uuid::Uuid::new_v4()));
+        let db = open(&dir.join("scan-state.json")).unwrap();
+        let plan: String = db
+            .query_row(
+                &format!("EXPLAIN QUERY PLAN {COPY_CANDIDATES}"),
+                ["kimi", "proof"],
+                |row| row.get(3),
+            )
+            .unwrap();
+        assert!(
+            plan.contains("usage_copy_proof") && plan.contains("copy_proof=?"),
+            "{plan}"
+        );
+        db.execute_batch(
+            "WITH RECURSIVE seq(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM seq WHERE i<30000)
+             INSERT INTO usage(source,id,account,time,day,model,tokens,rate_input,rate_cache,copy_proof)
+             SELECT 'kimi',i,'a',0,'2026-12-22','k3',100,80,0,i FROM seq",
+        ).unwrap();
+        // As in write(), all lookups share a transaction.
+        db.execute_batch("BEGIN").unwrap();
+        let start = std::time::Instant::now();
+        {
+            let mut stmt = db.prepare(COPY_CANDIDATES).unwrap();
+            for id in 1..=30000 {
+                let proof = id.to_string();
+                let mut rows = stmt.query(["kimi", &proof]).unwrap();
+                assert_eq!(
+                    rows.next().unwrap().unwrap().get::<_, String>(0).unwrap(),
+                    proof
+                );
+                assert!(rows.next().unwrap().is_none());
+            }
+        }
+        println!("30k proof lookups: {:?}", start.elapsed());
+        db.execute_batch("COMMIT").unwrap();
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn migrating_history_adds_indexes_and_preserves_entries() {

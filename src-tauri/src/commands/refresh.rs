@@ -30,6 +30,7 @@ use kimicodebar::kimi::oauth;
 use kimicodebar::kimi::web::{self, MonthlyInfo, WebError};
 use kimicodebar::provider::{ErrorCategory, Provider};
 use kimicodebar::quota::{KimiQuota, QuotaError};
+use kimicodebar::quota_assistant::{Sample, WindowKind};
 use kimicodebar::storage::{self, Account, CachedQuota};
 use kimicodebar::{history, i18n, local_usage};
 use tauri::{AppHandle, Emitter, Manager};
@@ -284,7 +285,7 @@ trait FetchSteps: Send + Sync + 'static {
 }
 
 /// 单个账号的收集：配额 / 余额 → 月度 → 会员等级，逐步限时、完成一步送一步。
-/// 发不发请求只看能力表；月度代次由调用方在发起前记录并传入
+/// 根据提供商能力和套餐空间选择请求。月度代次在请求前记录。
 async fn fetch_account<S: FetchSteps>(
     steps: Arc<S>,
     account: Account,
@@ -298,10 +299,10 @@ async fn fetch_account<S: FetchSteps>(
         Some(outcome) => outcome,
         None => FetchOutcome::TimedOut,
     };
-    // 会员等级：2026-09 起 usages 响应不再携带 user.membership，等级改由网页端
-    // GetSubscription 补；仅支持的提供商且本次配额未带回等级时才多发一请求
-    let quota_has_level =
-        matches!(&outcome, FetchOutcome::Success(payload) if payload.0.membership_level.is_some());
+    // Enterprise workspaces must not inherit a personal web subscription.
+    let business = matches!(&outcome, FetchOutcome::Success(payload) if payload.0.business);
+    let quota_has_level = matches!(&outcome, FetchOutcome::Success(payload)
+        if payload.0.membership_level.as_ref().is_some_and(|level| !level.starts_with("LEVEL_")));
     // 配额 / 余额先送出，不等同账号的月度与会员请求
     if tx
         .send(AccountUpdate::Quota {
@@ -314,7 +315,7 @@ async fn fetch_account<S: FetchSteps>(
     }
     // 月度总量（网页 token）：拿到配额后无论成败都继续尝试；
     // 没有这个来源的提供商（DeepSeek / GLM）直接跳过
-    if caps.monthly {
+    if caps.monthly && !business {
         let outcome = within_budget(budgets.monthly, steps.monthly(account_id.clone()))
             .await
             .unwrap_or(MonthlyOutcome::Failed(ErrorCategory::Timeout));
@@ -329,7 +330,7 @@ async fn fetch_account<S: FetchSteps>(
             return;
         }
     }
-    if caps.membership && !quota_has_level {
+    if caps.membership && !business && !quota_has_level {
         if let Some(level) = within_budget(budgets.membership, steps.membership(account_id.clone()))
             .await
             .flatten()
@@ -368,7 +369,10 @@ fn save_runtime_cache(account_id: &str, runtime: &AccountRuntime) {
         .as_ref()
         // 空占位不算配额：DeepSeek 账号顶层时间取余额刷新时间，
         // 否则缓存顶层 fetched_at 抄占位值自锁死、重启后又被预热回内存
-        .filter(|(quota, _)| !quota_is_placeholder(quota))
+        .filter(|(quota, _)| {
+            !quota_is_placeholder(quota)
+                || (runtime.monthly.is_some() && runtime.last_balance.is_none())
+        })
         .map(|(_, at)| *at)
         .or_else(|| runtime.last_balance.as_ref().map(|(_, at)| *at));
     if let Some(fetched_at) = fetched_at {
@@ -390,13 +394,24 @@ fn save_runtime_cache(account_id: &str, runtime: &AccountRuntime) {
     }
 }
 
-/// 追加一条历史采样；同轮月度随后补拉成功时会按同一秒覆盖补上最新月度占比
+fn save_quota_windows(account_id: &str, runtime: &AccountRuntime) {
+    if let Err(error) = runtime.quota_windows.save(account_id) {
+        tracing::warn!("Could not persist quota windows for {account_id}: {error}");
+    }
+}
+
+/// Only record a fresh monthly reading. A later web update can fill the same point.
 fn append_history_sample(account_id: &str, runtime: &AccountRuntime, fetched_at: i64) {
     if let Some((quota, _)) = &runtime.last_quota {
         let mut store = history::HistoryStore::load(account_id);
         store.append(history::sample_point(
             quota,
-            runtime.monthly.as_ref(),
+            quota.usage_monthly.as_ref().or_else(|| {
+                runtime
+                    .monthly
+                    .as_ref()
+                    .filter(|_| runtime.monthly_live && !quota.business)
+            }),
             fetched_at,
         ));
         if let Err(e) = store.save(account_id) {
@@ -437,9 +452,60 @@ fn apply_update(
                 }
                 // 成功：清错误、更新 last_quota 与原始响应
                 FetchOutcome::Success(payload) => {
-                    let (quota, fetched_at, raw) = *payload;
+                    let (mut quota, fetched_at, raw) = *payload;
                     runtime.error = None;
                     runtime.error_category = None;
+
+                    if let Some(account) = storage::load_settings().ok().and_then(|settings| {
+                        settings
+                            .accounts
+                            .into_iter()
+                            .find(|account| account.id == account_id)
+                    }) {
+                        let mut changed = runtime.quota_windows.set_provider(&account.provider);
+                        let (five_hour_trusted, weekly_trusted) = if account.is_glm() {
+                            kimicodebar::glm::models::prepare_assistant_quota(&mut quota, &raw)
+                        } else {
+                            (true, true)
+                        };
+                        runtime.glm_window_trust = (five_hour_trusted, weekly_trusted);
+                        if !account.is_glm() {
+                            quota.apply_kimi_plan();
+                        }
+                        // Only the short window needs a persisted series.
+                        changed |= runtime.quota_windows.keep_short_window();
+                        // A percentage and a count can both have a numeric limit of 100.
+                        // Never join them into the same slope, even if the reset is identical.
+                        if runtime.last_quota.as_ref().is_some_and(|(prev, _)| {
+                            prev.business != quota.business
+                                || prev.five_hour.as_ref().map(|d| d.ratio_only)
+                                    != quota.five_hour.as_ref().map(|d| d.ratio_only)
+                        }) {
+                            changed |= runtime.quota_windows.discard_short_window();
+                        }
+                        let sample = quota
+                            .five_hour
+                            .as_ref()
+                            .filter(|d| five_hour_trusted && !d.conflicting)
+                            .and_then(|detail| {
+                                Some(Sample {
+                                    at: fetched_at,
+                                    reset: detail.reset_time?.timestamp(),
+                                    used: detail.used,
+                                    limit: detail.limit,
+                                    remaining: detail.remaining,
+                                })
+                            });
+                        changed |= runtime.quota_windows.observe_prediction(
+                            WindowKind::FiveHour,
+                            sample,
+                            fetched_at,
+                            Some(5 * 3600),
+                        );
+                        if changed {
+                            save_quota_windows(&account_id, runtime);
+                        }
+                    }
                     runtime.last_raw_response = Some((truncate_raw_body(raw), fetched_at));
                     runtime.last_quota = Some((quota, fetched_at));
                     quota_fetched_at.insert(account_id.clone(), fetched_at);
@@ -482,6 +548,7 @@ fn apply_update(
             if monthly_success || monthly_expired_entered {
                 save_runtime_cache(&account_id, runtime);
             }
+            runtime.monthly_live = monthly_success;
             if monthly_success {
                 if let (Some(&fetched_at), Some((_, at))) = (
                     quota_fetched_at.get(&account_id),
@@ -496,8 +563,8 @@ fn apply_update(
         }
         AccountUpdate::Membership { account_id, level } => {
             let runtime = inner.accounts.entry(account_id.clone()).or_default();
-            // 会员等级回填：Some 才覆盖；配额失败时写到沿用的旧配额上（账号级语义）
-            if let Some((quota, _)) = runtime.last_quota.as_mut() {
+            // If the Code request failed we may still be holding a business cache.
+            if let Some((quota, _)) = runtime.last_quota.as_mut().filter(|(q, _)| !q.business) {
                 quota.membership_level = Some(level);
                 if quota_fetched_at.contains_key(&account_id) {
                     save_runtime_cache(&account_id, runtime);
@@ -673,6 +740,9 @@ async fn refresh_round<S: FetchSteps, H: RoundHooks>(
     let started = {
         let mut inner = state.inner.lock().unwrap();
         inner.loading = true;
+        for runtime in inner.accounts.values_mut() {
+            runtime.monthly_live = false;
+        }
         assemble_panel_state(&inner)
     };
     hooks.started(&started);
@@ -782,7 +852,7 @@ static LOCAL_SCAN_NOTIFY: AtomicBool = AtomicBool::new(false);
 /// - 已有补扫任务在等就不再起（在途扫描自己跑完会广播）；
 /// - `scan()` 内部单航班 + 180s 节流：有扫描在跑就排队拿它的结果，否则按需新扫一轮；
 /// - 没有结算出新扫描（节流命中）不广播
-fn kick_local_scan(app: &AppHandle) {
+pub(crate) fn kick_local_scan(app: &AppHandle) {
     if LOCAL_SCAN_NOTIFY.swap(true, Ordering::SeqCst) {
         return;
     }
@@ -794,8 +864,15 @@ fn kick_local_scan(app: &AppHandle) {
         let Ok(view) = settled else {
             return;
         };
-        if scan_settled(before, view.health.last_scan_at) && !total_silence() {
-            let _ = app.emit("local-usage-updated", ());
+        if !total_silence() {
+            let notice_app = app.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                crate::polling::notify_zcode_discovery(&notice_app)
+            })
+            .await;
+            if scan_settled(before, view.health.last_scan_at) {
+                let _ = app.emit("local-usage-updated", ());
+            }
         }
     });
 }

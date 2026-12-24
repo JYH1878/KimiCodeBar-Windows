@@ -222,6 +222,12 @@ fn front_end_fixture_data_health_and_panel_state_are_real_serialization() {
     );
     assert!(!glm_panel.low_warning, "刷新失败的账号不报低额");
     let kimi_panel = &panel.accounts[1];
+    assert!(kimi_panel.quota.as_ref().unwrap().weekly.is_none());
+    assert!(
+        panel.accounts[4].quota.is_none(),
+        "旧周缓存不恢复为当前配额"
+    );
+    assert!(!panel.accounts[4].low_warning, "旧周与过期月度不告警");
     assert_eq!(kimi_panel.error, None);
     assert_eq!(kimi_panel.fetched_at, Some(NOW));
     assert_eq!(
@@ -400,10 +406,11 @@ fn data_health_and_local_usage_commands_cover_partial_and_unassigned() {
         panel.accounts[0]
             .quota
             .as_ref()
-            .and_then(|q| q.weekly.as_ref())
+            .and_then(|q| q.five_hour.as_ref())
             .map(|w| w.percent_remaining),
-        Some(30.0)
+        Some(80.0)
     );
+    assert!(panel.accounts[0].quota.as_ref().unwrap().weekly.is_none());
 
     let _ = creds::clear_api_key("acc-1");
     match prev_home {

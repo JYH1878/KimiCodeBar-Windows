@@ -189,6 +189,12 @@ describe("样本覆盖的状态（前提不成立则其它断言没有代表意�
     expect(glm?.quota?.weekly?.percent_remaining).toBe(80);
     expect(glm?.low_warning).toBe(false);
     const kimi = panelStateFixture.accounts.find((a) => a.account.name === "账号 1");
+    expect(kimi?.quota?.weekly).toBeUndefined();
+    expect(kimi?.quota?.five_hour?.percent_remaining).toBe(50);
+    const legacy = panelStateFixture.accounts.find((a) => a.account.name === "老账号");
+    expect(legacy?.quota).toBeNull();
+    expect(legacy?.low_warning).toBe(false);
+    expect(legacy?.monthly?.total_pct).toBe(91.5);
     expect(kimi?.error).toBeNull();
     expect(kimi?.fetched_at).toBe(1785124830);
   });

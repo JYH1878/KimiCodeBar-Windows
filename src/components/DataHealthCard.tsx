@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { UsageHistory } from "./UsageHistory";
 import type { DataHealth } from "../types";
+import { openSettings } from "../ipc";
 import {
   getDataHealth,
   onLocalUsageUpdated,
@@ -53,7 +54,11 @@ function Figure({ label, value }: { label: string; value: string }) {
  * 数据来自 get_data_health（汇总、脱敏来源标签、错误类别）；quota-updated /
  * local-usage-updated / settings-changed 任一到达即重拉。
  */
-export function DataHealthCard({ open, onToggle }: { open: boolean; onToggle: () => void }) {
+export function DataHealthCard({ open, onToggle, onZcode }: {
+  open: boolean;
+  onToggle: () => void;
+  onZcode?: () => void;
+}) {
   const { t, i18n } = useTranslation();
   const [historyOpen, setHistoryOpen] = useState(false);
   const [health, setHealth] = useState<DataHealth | null>(null);
@@ -67,7 +72,6 @@ export function DataHealthCard({ open, onToggle }: { open: boolean; onToggle: ()
   // 单调递增请求序号：只有最新一次 getDataHealth 允许写回状态；
   // 乱序返回的旧成功 / 旧失败、折叠或重开前的在途请求一律丢弃
   const requestSeq = useRef(0);
-
   const load = useCallback(async () => {
     const seq = ++requestSeq.current;
     try {
@@ -114,6 +118,8 @@ export function DataHealthCard({ open, onToggle }: { open: boolean; onToggle: ()
   const overall = health === null ? null : overallView(health, t);
   const now = health === null ? 0 : health.now;
   const local = health === null ? null : health.local;
+  const zcode = health?.zcode;
+  const format = new Intl.NumberFormat(i18n.language);
   const unassigned = local === null ? null : unassignedView(local.unassigned, t);
   // 进程内还没完成过扫描时只有账本累计可报，「本轮」数字不展示（0 不是实测值）
   const scanned = local !== null && local.state !== "never";
@@ -145,6 +151,22 @@ export function DataHealthCard({ open, onToggle }: { open: boolean; onToggle: ()
             </button>
           </div>
           {error !== null && <p className="hint-err">{t("dataHealth.loadError", { error })}</p>}
+          {zcode && (zcode.available || zcode.bindings.length > 0 ||
+            zcode.assigned_calls > 0 || zcode.unassigned_calls > 0) && (
+              <div>
+                <button type="button" className="btn" onClick={onZcode ?? (() => void openSettings("zcode-attribution"))}>
+                  {t("zcode.title")}
+                </button>
+                <p className="health-row-meta"><span>{t("zcode.assigned", {
+                  calls: format.format(zcode.assigned_calls), tokens: format.format(zcode.assigned_tokens),
+                })}</span>{" · "}<span>{t("zcode.unassigned", {
+                  calls: format.format(zcode.unassigned_calls), tokens: format.format(zcode.unassigned_tokens),
+                })}</span></p>
+                {zcode.unassigned_calls > 0 && <p className="hint-muted">{t("zcode.reason")}</p>}
+                {!zcode.available && <p className="hint-muted">{t("zcode.sourceMissing")}</p>}
+                <p className="hint-muted">{t("zcode.bindingHint")}</p>
+              </div>
+            )}
           {health === null ? (
             !refreshing && error === null && <p className="hint-muted">{t("settings.loading")}</p>
           ) : (

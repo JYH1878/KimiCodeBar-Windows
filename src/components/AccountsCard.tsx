@@ -1,20 +1,28 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import type { Account, AccountProvider, CredentialStatus, LoginMethod } from "../types";
+import type { Account, AccountProvider, CredentialStatus, LoginMethod, ZcodeAttributionStatus, ZcodeChannel } from "../types";
 import {
+  acknowledgeZcodeNotices,
   addAccount,
   deleteAccount,
   getCredentialStatus,
+  getZcodeStatus,
+  onLocalUsageUpdated,
+  onSettingsChanged,
   listAccounts,
   moveAccount,
   renameAccount,
   setAccountLoginMethod,
   setApiKey,
   setWebToken,
+  setZcodeBinding,
 } from "../ipc";
 import { ApiKeySection } from "./ApiKeySection";
 import { DeviceLoginSection } from "./DeviceLoginSection";
+import { ZcodeAttribution } from "./ZcodeAttribution";
 import { WebTokenSection } from "./WebTokenSection";
+
+type PendingLink = { channel: ZcodeChannel; account: Account };
 
 interface AccountsCardProps {
   /** 折叠态（首装无账号时父组件强制展开引导） */
@@ -23,13 +31,34 @@ interface AccountsCardProps {
   /** 定位信号：递增表示收到 settings-navigate("account-add")，
    *  卡片滚动到添加表单并聚焦名称输入框 */
   addFocusTick: number;
+  zcodeFocusTick?: number;
 }
 
 /** 设置页「账号」管理卡：账号列表（改名/排序/二次确认删除）+ 添加表单 +
  *  按账号的凭证配置区（登录方式 / API Key / OAuth / 网页 token 全部从全局迁入本卡） */
-export function AccountsCard({ open, onToggle, addFocusTick }: AccountsCardProps) {
+export function AccountsCard({ open, onToggle, addFocusTick, zcodeFocusTick = 0 }:  AccountsCardProps) {
   const { t } = useTranslation();
   const [accounts, setAccounts] = useState<Account[]>([]);
+  const [zcode, setZcode] = useState<ZcodeAttributionStatus>();
+  const [zcodeOpen, setZcodeOpen] = useState(false);
+  const zcodeFocusDone = useRef(0);
+  const reloadZcode = useCallback(async () => {
+    try { setZcode(await getZcodeStatus()); } catch { setZcode(undefined); }
+  }, []);
+  useEffect(() => {
+    void reloadZcode();
+    return onLocalUsageUpdated(() => void reloadZcode());
+  }, [reloadZcode]);
+  useEffect(() => {
+    if (zcodeFocusTick !== zcodeFocusDone.current) setZcodeOpen(true);
+  }, [zcodeFocusTick]);
+  useEffect(() => {
+    if (!open || !zcodeOpen || !zcode || zcodeFocusTick === zcodeFocusDone.current) return;
+    const section = document.getElementById("zcode-attribution");
+    section?.scrollIntoView({ block: "start" });
+    section?.focus({ preventScroll: true });
+    zcodeFocusDone.current = zcodeFocusTick;
+  }, [open, zcodeOpen, zcode, zcodeFocusTick]);
   // 各账号的凭证状态徽标（按账号 id 索引）
   const [statusMap, setStatusMap] = useState<Record<string, CredentialStatus>>({});
   // 展开凭证配置区的账号 id；null = 全部收起
@@ -46,6 +75,9 @@ export function AccountsCard({ open, onToggle, addFocusTick }: AccountsCardProps
   const [newMethod, setNewMethod] = useState<LoginMethod>("api_key");
   const [newKey, setNewKey] = useState("");
   const [newWebToken, setNewWebToken] = useState("");
+  const [linkZcode, setLinkZcode] = useState(false);
+  const [linkPlan, setLinkPlan] = useState<ZcodeChannel | "">("");
+  const [failedLink, setFailedLink] = useState<(PendingLink & { conflict: boolean }) | null>(null);
   const [creating, setCreating] = useState(false);
   const [addError, setAddError] = useState<string | null>(null);
   const [addOk, setAddOk] = useState<string | null>(null);
@@ -89,6 +121,7 @@ export function AccountsCard({ open, onToggle, addFocusTick }: AccountsCardProps
 
   useEffect(() => {
     void reload();
+    return onSettingsChanged(() => void reload());
   }, [reload]);
 
   // 面板「+」定位到添加表单：滚动 + 聚焦名称输入
@@ -146,10 +179,32 @@ export function AccountsCard({ open, onToggle, addFocusTick }: AccountsCardProps
     }
   };
 
+  const linkNewAccount = async ({ channel, account }: PendingLink) => {
+    try {
+      await setZcodeBinding(channel, account.id, true);
+      setFailedLink(null);
+      setAddOk(t("zcode.linkedNew", { name: account.name }));
+    } catch (error) {
+      setFailedLink({ channel, account, conflict: String(error) === "zcode_binding_conflict" });
+    }
+    await reloadZcode();
+  };
+
+  const retryLink = async (link: PendingLink) => {
+    setCreating(true);
+    setAddOk(null);
+    await linkNewAccount(link);
+    setCreating(false);
+  };
+
+  const wantsLink = newProvider === "glm" && linkZcode;
+  const incompleteLink = wantsLink && (!linkPlan || !newKey.trim() || !zcode?.available || failedLink !== null);
+
   /** 添加账号：建账号 → 存登录方式 → 按需存 API Key / 网页 token。
    *  DeepSeek / GLM 账号只有 API Key 一种凭证（固定 login_method=api_key，无网页 token）。
    *  账号建好后凭证保存失败不回滚账号（列表照常刷新，错误原样展示，可在配置区补配） */
   const create = async () => {
+    if (creating || incompleteLink) return;
     setCreating(true);
     setAddError(null);
     setAddOk(null);
@@ -178,6 +233,8 @@ export function AccountsCard({ open, onToggle, addFocusTick }: AccountsCardProps
     setNewName("");
     setNewKey("");
     setNewWebToken("");
+    setLinkZcode(false);
+    setLinkPlan("");
     setExpandedId(account.id);
     // OAuth 账号：连贯引导，自动发起设备码授权
     setAutoStartOAuthFor(newProvider === "kimi" && newMethod === "oauth" ? account.id : null);
@@ -186,21 +243,44 @@ export function AccountsCard({ open, onToggle, addFocusTick }: AccountsCardProps
       setAddError(t("accounts.createdButCredFailed", { name: account.name, error: credError }));
     } else {
       setAddOk(t("accounts.created", { name: account.name }));
+      if (wantsLink && linkPlan && account.provider === "glm" && !account.glm_team) {
+        await linkNewAccount({ channel: linkPlan, account });
+      }
     }
     setCreating(false);
   };
 
   const atCap = accounts.length >= 10;
+  const pendingChannels = zcode?.pending_channels;
+  const pending = (pendingChannels?.length ?? 0) > 0;
+  const dismissNotice = async () => {
+    try {
+      await acknowledgeZcodeNotices();
+      setZcode((value) => value && { ...value, pending_channels: [] });
+    } catch {
+      setRowError(t("zcode.unavailable"));
+    }
+  };
+  useEffect(() => {
+    if (open && zcodeOpen && pending) void acknowledgeZcodeNotices()
+      .then(() => setZcode((value) => value && { ...value, pending_channels: [] }))
+      .catch(() => {});
+  }, [open, zcodeOpen, pending]);
 
   return (
     <section className="scard">
       <button type="button" className="collapse-head" onClick={onToggle} aria-expanded={open}>
         <span className="scard-title">{t("accounts.title")}</span>
+        {pending && <span className="association-dot" role="img" aria-label={t("zcode.newDiscovery")} />}
         <span className="muted-text">{t("accounts.count", { count: accounts.length })}</span>
         <span className={`chevron${open ? " open" : ""}`}>▸</span>
       </button>
       {open && (
         <>
+          {pending && !zcodeOpen && <div className="row-end">
+            <span>{t("zcode.newDiscovery")}</span>
+            <button type="button" className="btn" onClick={() => void dismissNotice()}>{t("zcode.ignoreDiscovery")}</button>
+          </div>}
           {rowError !== null && <p className="hint-err">{rowError}</p>}
           {accounts.length === 0 && <p className="hint-muted">{t("accounts.empty")}</p>}
 
@@ -228,7 +308,7 @@ export function AccountsCard({ open, onToggle, addFocusTick }: AccountsCardProps
                     <span className="account-name">{a.name}</span>
                   )}
                   {a.provider === "deepseek" && <span className="badge">DeepSeek</span>}
-                  {a.provider === "glm" && <span className="badge">GLM</span>}
+                  {a.provider !== "deepseek" && <span className="badge">{a.provider === "glm" ? "GLM" : "Kimi"}</span>}
                   {status?.api_key_configured && <span className="badge">Key</span>}
                   {status?.oauth_configured && <span className="badge">OAuth</span>}
                   {status?.web_token_configured && <span className="badge">{t("accounts.monthlyBadge")}</span>}
@@ -345,6 +425,17 @@ export function AccountsCard({ open, onToggle, addFocusTick }: AccountsCardProps
             );
           })}
 
+          {zcode && (zcode.available || zcode.bindings.length > 0 || zcodeOpen) && (
+            <div className="account-links">
+              <button type="button" className="collapse-head" aria-expanded={zcodeOpen}
+                onClick={() => setZcodeOpen((value) => !value)}>
+                <span className="scard-title">{t("zcode.title")}</span>
+                <span aria-hidden="true" className={`chevron${zcodeOpen ? " open" : ""}`}>▸</span>
+              </button>
+              {zcodeOpen && <ZcodeAttribution accounts={accounts} status={zcode} refresh={reloadZcode} />}
+            </div>
+          )}
+
           {/* 添加表单（面板「+」定位锚点 id="account-add"） */}
           <div className="account-add" id="account-add" ref={addFormRef}>
             <p className="sub-title">{t("accounts.addTitle")}</p>
@@ -437,16 +528,47 @@ export function AccountsCard({ open, onToggle, addFocusTick }: AccountsCardProps
                     autoComplete="off"
                   />
                 )}
+                {newProvider === "glm" && (zcode?.available || wantsLink) && <>
+                  <label className="form-row">
+                    {t("zcode.linkNew")}
+                    <input type="checkbox" checked={linkZcode} disabled={creating || failedLink !== null}
+                      onChange={(event) => {
+                        setLinkZcode(event.target.checked);
+                        setLinkPlan("");
+                      }} />
+                  </label>
+                  {wantsLink && <label className="form-row">{t("zcode.linkPlan")}
+                    <select className="input" value={linkPlan} disabled={creating}
+                      onChange={(event) => setLinkPlan(event.target.value as ZcodeChannel | "")}>
+                      <option value="">{t("zcode.choosePlan")}</option>
+                      <option value="account:bigmodel-individual-coding-plan">{t("zcode.codingPlan")}</option>
+                      <option value="account:bigmodel-start-plan">{t("zcode.startPlan")}</option>
+                    </select>
+                  </label>}
+                  {wantsLink && !zcode?.available && <p className="hint-err">{t("zcode.sourceMissing")}</p>}
+                </>}
                 {addError !== null && <p className="hint-err">{addError}</p>}
                 {addOk !== null && <p className="hint-ok">{addOk}</p>}
                 <div className="row-end">
-                  <button type="button" className="btn primary" onClick={() => void create()} disabled={creating}>
+                  <button type="button" className="btn primary" onClick={() => void create()} disabled={creating || incompleteLink}>
                     {creating ? t("accounts.creating") : t("accounts.create")}
                   </button>
                 </div>
               </>
             )}
           </div>
+          {failedLink && <div className="account-add">
+            <p role="alert" className="hint-err">{t(failedLink.conflict ? "zcode.linkConflict" : "zcode.linkFailed",
+              { name: failedLink.account.name })}</p>
+            <div className="row-end">
+              <button type="button" className="btn" disabled={creating} onClick={() => setFailedLink(null)}>
+                {t("zcode.cancel")}
+              </button>
+              <button type="button" className="btn" disabled={creating} onClick={() => void retryLink(failedLink)}>
+                {t("zcode.retryLink")}
+              </button>
+            </div>
+          </div>}
         </>
       )}
     </section>

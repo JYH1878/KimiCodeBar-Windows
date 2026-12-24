@@ -16,6 +16,7 @@ const AXIS_BASELINE = 12;
 const DATE_BASELINE = 26;
 const SERIES = [
   { field: "weekly", label: "trend.legend7d", color: "var(--accent)" },
+  { field: "monthly", label: "trend.legendMonth", color: "var(--seg-kimi, var(--accent))" },
   { field: "five_hour", label: "trend.legend5h", color: "var(--accent-2)" },
 ] as const;
 
@@ -86,7 +87,11 @@ function layoutAxisLabels(ticks: AxisTick[], nowLabel: string) {
 
 const y = (pct: number) => BOTTOM - (BOTTOM - TOP) * Math.min(100, Math.max(0, pct)) / 100;
 
-export function TrendCard({ points }: { points: HistoryPoint[] | null }) {
+export function TrendCard({ points, weekly = true, monthly = false }: {
+  points: HistoryPoint[] | null;
+  weekly?: boolean;
+  monthly?: boolean;
+}) {
   const { t, i18n } = useTranslation();
   const uid = useId();
   const [selectedTime, setSelectedTime] = useState<number | null>(null);
@@ -99,8 +104,11 @@ export function TrendCard({ points }: { points: HistoryPoint[] | null }) {
   const sampleClock = useMemo(() => new Intl.DateTimeFormat(i18n.language, {
     month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hourCycle: "h23",
   }), [i18n.language]);
-  const samples = useMemo(() => (points ?? []).filter(p => p.t >= start && p.t <= end)
-    .sort((a, b) => a.t - b.t), [points, start, end]);
+  const enabled = useMemo(() => SERIES.filter(s =>
+    s.field === "weekly" ? weekly : s.field === "monthly" ? monthly : true), [weekly, monthly]);
+  const samples = useMemo(() => (points ?? []).filter(p => p.t >= start && p.t <= end &&
+    enabled.some(s => p[s.field] != null)).sort((a, b) => a.t - b.t), [points, start, end, enabled]);
+  const series = enabled.filter(s => samples.some(p => p[s.field] != null));
 
   const entries = useMemo(() => {
     const list: Entry[] = [];
@@ -142,7 +150,7 @@ export function TrendCard({ points }: { points: HistoryPoint[] | null }) {
     ? `${sampleClock.format(entry.from * 1000)} – ${sampleClock.format(entry.to * 1000)}`
     : sampleClock.format(entry.time * 1000);
   const detail = (entry: Entry) => entry.kind === "gap" ? [t("trend.gap")]
-    : SERIES.map(s => `${t(s.label)} ${formatPct(entry.point[s.field])}`);
+    : series.map(s => `${t(s.label)} ${formatPct(entry.point[s.field])}`);
 
   function inspect(event: PointerEvent<HTMLDivElement>) {
     if (event.buttons !== 0 || event.pointerType === "touch") return;
@@ -169,11 +177,12 @@ export function TrendCard({ points }: { points: HistoryPoint[] | null }) {
     setSelectedTime(entries[Math.min(entries.length - 1, Math.max(0, next))].time);
   }
 
+  if (samples.length === 0) return null;
   return (
     <div className="pcard trend-card">
       <div className="usage-head">
         <span className="usage-title">{t("trend.title")}</span>
-        <span className="trend-legend">{SERIES.map(s => (
+        <span className="trend-legend">{series.map(s => (
           <span key={s.field} className="trend-legend-item">
             <span className="trend-chip" style={{ background: s.color }} />{t(s.label)}
           </span>
@@ -211,7 +220,7 @@ export function TrendCard({ points }: { points: HistoryPoint[] | null }) {
               {axisTicks.filter(tick => tick.midnight).map(tick => (
                 <line key={tick.x} className="trend-midnight" x1={tick.x} x2={tick.x} y1={TOP} y2={BOTTOM} />
               ))}
-              {SERIES.map(s => {
+              {series.map(s => {
                 const segments: { x: number; y: number }[][] = [];
                 let penUp = true;
                 for (const entry of entries) {
@@ -231,7 +240,7 @@ export function TrendCard({ points }: { points: HistoryPoint[] | null }) {
               })}
               {active?.kind === "sample" && <g>
                 <line className="trend-cursor" x1={x(active.time)} x2={x(active.time)} y1={TOP} y2={BOTTOM} />
-                {SERIES.map(s => {
+                {series.map(s => {
                   const value = active.point[s.field];
                   return value == null ? null : <circle key={s.field} cx={x(active.time)} cy={y(value)} r="3" fill={s.color} stroke="var(--card-bg)" />;
                 })}

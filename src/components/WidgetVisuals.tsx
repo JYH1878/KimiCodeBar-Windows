@@ -4,13 +4,15 @@ import type { WidgetState } from "../types";
 
 type Tone = "normal" | "warning" | "critical" | "unknown";
 export type WidgetView = "orbit" | "rail" | "dock";
-type Metric = "5h" | "7d";
+type Metric = "5h" | "7d" | "mo";
 
 export function widgetWindows(state: WidgetState) {
-  return [
+  const windows = [
     { metric: "5h", pct: state.five_hour_pct, resetAt: state.five_hour_reset_at },
     { metric: "7d", pct: state.weekly_pct, resetAt: state.weekly_reset_at },
+    { metric: "mo", pct: state.monthly_pct ?? null, resetAt: state.monthly_reset_at ?? null },
   ] as const;
+  return windows.filter(({ pct }) => pct !== null && Number.isFinite(pct));
 }
 
 export function widgetResetPassed(resetAt: number | null, now: number): boolean {
@@ -117,6 +119,11 @@ function Mark() {
   return <span className="orbit-mark" aria-hidden="true">!</span>;
 }
 
+function shortLabel(metric: Metric | null, language: string) {
+  if (metric === "mo") return resolveLang(language) === "zh" ? "月" : "mo";
+  return metric ?? "";
+}
+
 function OrbitRing({ pct, tone }: { pct: number | null; tone: Tone }) {
   const progress = Math.max(0, Math.min(100, pct ?? 0));
   return (
@@ -147,10 +154,11 @@ function RailRow({ metric, pct, tone, highlighted, reset, expired, threshold }: 
   expired: string | null;
   threshold: number;
 }) {
+  const { i18n } = useTranslation();
   return (
     <div className="rail-reading">
       <div className="rail-row">
-        <span className="rail-label">{metric}{tone === "critical" && <Mark />}</span>
+        <span className="rail-label">{shortLabel(metric, i18n.language)}{tone === "critical" && <Mark />}</span>
         <span className="rail-track" data-missing={pct === null}>
           {pct !== null && pct > 0 && <span className="rail-fill" data-tone={tone} style={{ width: `${pct}%` }} />}
         </span>
@@ -180,7 +188,9 @@ export function WidgetVisuals({ state, view, now }: {
   const isBalance = state.account_kind === "balance";
   const live = state.freshness === "live";
   const displayedFreshness = widgetDisplayFreshness(state, now);
-  const metric = state.center_metric === "five_hour" ? "5h" : state.center_metric === "weekly" ? "7d" : null;
+  const metric = state.center_metric === "five_hour" ? "5h" : state.center_metric === "weekly" ? "7d"
+    : state.center_metric === "monthly" ? "mo" : null;
+  const label = shortLabel(metric, i18n.language);
   const balanceAmount = widgetCnyAmount(state);
   const center = state.center_pct;
   const number = center === null ? null : displayPercent(center, state.warn_threshold_pct);
@@ -193,13 +203,13 @@ export function WidgetVisuals({ state, view, now }: {
   const alarmWindows = windows.filter(({ tone }) => tone === "critical");
   const critical = balanceStatus === "critical" || alarmWindows.length > 0;
   const otherAlarm = alarmWindows.find((window) => window.metric !== metric);
-  const alertMetric = alarmWindows.length === 1 && otherAlarm ? otherAlarm.metric : "";
+  const alertMetric = alarmWindows.length === 1 && otherAlarm ? shortLabel(otherAlarm.metric, i18n.language) : "";
   const balanceHint = state.balance_status === "unavailable" ? "widget.balanceUnavailableShort"
     : balanceAmount === null ? "widget.balanceUnknownShort" : critical ? "widget.lowBalance" : "widget.balance";
   const freshnessLabel = t(`widget.freshness.${displayedFreshness}`);
   const hint = !live ? freshnessLabel : isBalance
     ? t(balanceHint)
-    : centerExpired ? t("widget.freshness.cached") : `${metric} ${t("widget.remaining")}`;
+    : centerExpired ? t("widget.freshness.cached") : `${label} ${t("widget.remaining")}`;
 
   if (view === "dock") {
     return (
@@ -230,7 +240,8 @@ export function WidgetVisuals({ state, view, now }: {
       };
     });
     return (
-      <div className="dual-rail widget-surface" data-resets={rows.some(({ reset, expired }) => reset !== null || expired !== null)} aria-hidden="true">
+      <div className="dual-rail widget-surface" data-count={rows.length}
+        data-resets={rows.some(({ reset, expired }) => reset !== null || expired !== null)} aria-hidden="true">
         <div className={railLive ? "rail-header" : "rail-header rail-header-status"}>
           {state.account_name && (railLive ? <>{state.account_name} · </> : <span className="rail-status-account">{state.account_name}</span>)}
           <span>{heading}</span>
@@ -265,7 +276,7 @@ export function WidgetVisuals({ state, view, now }: {
           <span className="orbit-hint">
             {isBalance && live && balanceStatus !== "unknown" && !critical && <span className="balance-dot" data-tone={balanceStatus} />}
             {alertMetric && live && !centerExpired ? (
-              <>{metric} · <span className="orbit-mark">!{alertMetric}</span></>
+              <>{label} · <span className="orbit-mark">!{alertMetric}</span></>
             ) : (
               <>{critical && <><span className="orbit-mark">!{alertMetric}</span>{" "}</>}{hint}</>
             )}

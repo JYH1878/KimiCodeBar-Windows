@@ -28,14 +28,23 @@ fn assert_mmdd_hhmm(s: &str) {
 }
 
 #[test]
-fn weekly_percent_is_remaining_semantics() {
-    let q = parse_usage(&fixture("full_response.json")).unwrap();
-    let w = q.weekly.as_ref().expect("weekly 应存在");
-    assert_eq!(w.limit, 100.0);
-    assert_eq!(w.used, 30.0);
-    assert_eq!(w.remaining, 70.0);
-    // 剩余语义：remaining/limit*100 = 70（Mac 版是已用 30）
-    assert!((w.percent_remaining - 70.0).abs() < 1e-9);
+fn only_an_explicit_business_week_uses_weekly_remaining_semantics() {
+    assert!(parse_usage(&fixture("full_response.json"))
+        .unwrap()
+        .weekly
+        .is_none());
+    // Synthetic workspace guard. The legacy top-level row is never the source.
+    let q = parse_usage(
+        r#"{"user":{"businessId":"org"},"usage":{"limit":"100","used":"100"},
+        "usages":{"limit_7d":{"used_ratio":0.30}}}"#,
+    )
+    .unwrap();
+    let w = q.weekly.unwrap();
+    assert!(q.business && w.ratio_only);
+    assert_eq!(
+        (w.limit, w.used, w.remaining, w.percent_remaining),
+        (100.0, 30.0, 70.0, 70.0)
+    );
 }
 
 #[test]
@@ -138,9 +147,9 @@ fn booster_wallet_snake_case_key_parsed() {
 #[test]
 fn reset_time_parsed_and_formatted() {
     let q = parse_usage(&fixture("full_response.json")).unwrap();
-    let w = q.weekly.as_ref().expect("weekly 应存在");
-    // 含毫秒的 ISO8601 正确解析（+08:00 → UTC 04:00）
-    let expected = DateTime::parse_from_rfc3339("2027-01-10T12:00:00.000+08:00")
+    let w = q.five_hour.as_ref().unwrap();
+    // 含毫秒的 ISO8601 正确解析（+08:00 → UTC 00:00）
+    let expected = DateTime::parse_from_rfc3339("2027-01-05T08:00:00.000+08:00")
         .unwrap()
         .with_timezone(&Utc);
     assert_eq!(w.reset_time, Some(expected));
@@ -153,8 +162,8 @@ fn reset_time_parsed_and_formatted() {
 #[test]
 fn invalid_reset_time_tolerated_as_none() {
     let q =
-        parse_usage(r#"{"usage":{"limit":"100","used":"30","resetTime":"not-a-date"}}"#).unwrap();
-    let w = q.weekly.expect("weekly 应存在");
+        parse_usage(r#"{"limits":[{"window":{"duration":300},"detail":{"limit":"100","used":"30","resetTime":"not-a-date"}}]}"#).unwrap();
+    let w = q.five_hour.unwrap();
     assert!(w.reset_time.is_none());
     assert_eq!(w.reset_time_text(), "未知");
     assert_eq!(w.time_until_reset(), "未知");
@@ -180,7 +189,13 @@ fn empty_json_object_yields_all_none() {
 fn missing_values_backfilled_from_each_other() {
     let q = parse_usage(&fixture("missing_values.json")).unwrap();
     // used 缺失 → 用 limit - remaining 反推
-    let w = q.weekly.as_ref().expect("weekly 应存在");
+    assert!(q.weekly.is_none());
+    let w = parse_usage(
+        r#"{"limits":[{"window":{"duration":300},"detail":{"limit":"100","remaining":"70"}}]}"#,
+    )
+    .unwrap()
+    .five_hour
+    .unwrap();
     assert_eq!(w.used, 30.0);
     assert_eq!(w.remaining, 70.0);
     assert!((w.percent_remaining - 70.0).abs() < 1e-9);
@@ -194,11 +209,8 @@ fn missing_values_backfilled_from_each_other() {
 #[test]
 fn proto3_omitted_sections_default_gracefully() {
     let q = parse_usage(&fixture("proto3_omitted.json")).unwrap();
-    // usage 仅有 limit：used/remaining 均缺失 → 按未使用处理
-    let w = q.weekly.as_ref().expect("weekly 应存在");
-    assert_eq!(w.used, 0.0);
-    assert_eq!(w.remaining, 200.0);
-    assert!((w.percent_remaining - 100.0).abs() < 1e-9);
+    // The remaining legacy usage object cannot restore a weekly window.
+    assert!(q.weekly.is_none());
     // membership.level 缺失 → None
     assert!(q.membership_level.is_none());
     // boosterWallet 只有 status：启用、余额 ¥0、开关缺省 false、金额字段 None
@@ -231,7 +243,7 @@ fn explicit_exhaustion_and_real_full_quota_remain_authoritative() {
         r#"{"usage":{"limit":"100","used":"100","remaining":"0"},"limits":[{"window":{"duration":300},"detail":{"limit":"50","used":"50","remaining":"0"}}]}"#,
     )
     .unwrap();
-    assert_eq!(exhausted.weekly.as_ref().unwrap().percent_remaining, 0.0);
+    assert!(exhausted.weekly.is_none());
     assert_eq!(exhausted.five_hour.as_ref().unwrap().percent_remaining, 0.0);
     assert!(needs_low_warning(&exhausted, 20.0));
 
@@ -239,7 +251,7 @@ fn explicit_exhaustion_and_real_full_quota_remain_authoritative() {
         r#"{"usage":{"limit":"100","used":"0","remaining":"100"},"limits":[{"window":{"duration":300},"detail":{"limit":"50","used":"0","remaining":"50"}}]}"#,
     )
     .unwrap();
-    assert_eq!(full.weekly.as_ref().unwrap().percent_remaining, 100.0);
+    assert!(full.weekly.is_none());
     assert_eq!(full.five_hour.as_ref().unwrap().percent_remaining, 100.0);
     assert!(!needs_low_warning(&full, 20.0));
 }
@@ -286,14 +298,14 @@ fn time_until_reset_text_variants() {
 #[test]
 fn low_warning_not_triggered_when_all_windows_healthy() {
     let q = parse_usage(&fixture("full_response.json")).unwrap();
-    // 最低的是 total 60%（weekly 70 / five_hour 80）
+    // 最低的是 total 60%（five_hour 80）
     assert!(!needs_low_warning(&q, 20.0));
 }
 
 #[test]
 fn low_warning_triggered_when_any_window_below_threshold() {
     let q = parse_usage(&fixture("low_quota.json")).unwrap();
-    // weekly 剩 5%、five_hour 剩 10%、total 剩 98%
+    // five_hour 剩 10%、total 剩 98%
     assert!(needs_low_warning(&q, 20.0));
     // 阈值压到不超过 5% 则不告警（判定是严格小于）
     assert!(!needs_low_warning(&q, 5.0));
@@ -302,7 +314,7 @@ fn low_warning_triggered_when_any_window_below_threshold() {
 
 #[test]
 fn low_warning_threshold_is_strict_less_than() {
-    let q = parse_usage(r#"{"usage":{"limit":"100","used":"80","remaining":"20"}}"#).unwrap();
+    let q = parse_usage(r#"{"limits":[{"window":{"duration":300},"detail":{"limit":"100","used":"80","remaining":"20"}}]}"#).unwrap();
     // 恰好等于阈值不告警
     assert!(!needs_low_warning(&q, 20.0));
     assert!(needs_low_warning(&q, 20.1));
@@ -330,9 +342,8 @@ fn real_sanitized_response_parses_correctly() {
     // totalQuota:{}（limit/remaining 均缺失）→ total 为 None
     assert!(q.total.is_none());
 
-    // weekly：limit=100 used=13 → 剩 87%
-    let w = q.weekly.as_ref().expect("weekly 应存在");
-    assert!((w.percent_remaining - 87.0).abs() < 1e-9);
+    // 本样本来自旧个人套餐。当前规则保留五小时，忽略历史周额度。
+    assert!(q.weekly.is_none());
 
     // five_hour（limits[] 中 window.duration==300）：limit=100 used=64 → 剩 36%
     let f = q.five_hour.as_ref().expect("five_hour 应存在");

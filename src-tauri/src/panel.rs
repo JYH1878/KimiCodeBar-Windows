@@ -235,6 +235,12 @@ fn fit_panel_to_screen(app: &AppHandle, window: &WebviewWindow, tray: TrayRect, 
         .map(|h| h.max(MIN_PANEL_HEIGHT))
         .unwrap_or_else(|| base_panel_height(conf.height, minimal_mode));
     let target_h = effective_panel_height(base, monitor.size().height, scale);
+    // 快速切回高页时，旧收矮动画可能还没发第一帧。即使当前尺寸
+    // 恰好等于新目标，也要先让旧动画失效，避免它稍后把面板拉矮。
+    if !animate {
+        RESIZE_ANIM_SEQ.fetch_add(1, Ordering::SeqCst);
+        RESIZE_ANIM_TARGET.store(0, Ordering::SeqCst);
+    }
     // 已接近目标尺寸就不动（当前尺寸按窗口自己所在显示器的缩放比换算）
     let cur_scale = window.scale_factor().unwrap_or(scale);
     if let Ok(inner) = window.inner_size() {
@@ -247,11 +253,6 @@ fn fit_panel_to_screen(app: &AppHandle, window: &WebviewWindow, tray: TrayRect, 
     // animate=false（开窗前校准 / 切页期高度冻结的瞬时到位）一次性到位；
     // animate=true（开窗后内容驱动）走缓动动画
     if !animate {
-        // 瞬时到位必须先作废在播的高度动画：否则在播缓动的后续帧会把瞬时结果覆盖回去
-        // （issue #48 第二轮实机取证抓到：上一翻沉降触发的收矮缓动尾帧把下一翻的
-        // 瞬时长高拖回矮值，高页被裁着滑完、沉降后再弹回——窗口高度乱抖的卡顿本体）
-        RESIZE_ANIM_SEQ.fetch_add(1, Ordering::SeqCst);
-        RESIZE_ANIM_TARGET.store(0, Ordering::SeqCst);
         let _ = window.set_size(Size::Logical(LogicalSize::new(conf.width, target_h)));
         return;
     }

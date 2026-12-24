@@ -115,6 +115,7 @@ mod opencode;
 mod state;
 mod tail;
 mod zcode;
+pub mod zcode_attribution;
 mod zcode_db;
 mod zcode_pairing;
 
@@ -324,7 +325,7 @@ pub fn scan() -> ScanView {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     // 等锁期间可能已有同轮扫描完成：再查一次缓存，不重复全量读盘
-    if let Some(view) = cached_view(now_secs) {
+    if let Some(view) = cached_view(chrono::Local::now().timestamp()) {
         return view;
     }
     let seq = SCAN_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
@@ -332,11 +333,12 @@ pub fn scan() -> ScanView {
     #[cfg(test)]
     let _active = test_support::ActiveScan::enter();
     let view = scan_fresh(chrono::Local::now().timestamp_millis(), &chrono::Local);
-    SCAN_IN_FLIGHT.store(false, Ordering::SeqCst);
     // 代次闸门：持锁期间 seq 恒为最新；闸门是为「将来有人把扫描挪到锁外」设的防线
     if should_publish(seq, SCAN_SEQ.load(Ordering::SeqCst)) {
-        *cache_guard() = Some((now_secs, view.clone()));
+        // 全量重扫可能超过节流周期，等待中的请求仍应共享刚完成的结果。
+        *cache_guard() = Some((chrono::Local::now().timestamp(), view.clone()));
     }
+    SCAN_IN_FLIGHT.store(false, Ordering::SeqCst);
     view
 }
 
@@ -525,6 +527,8 @@ struct HarnessInput {
     opencode_config_dirs: Vec<PathBuf>,
     /// (api_key, 账号 id)
     key_accounts: Vec<(String, String)>,
+    zcode_bindings: Vec<(String, String, i64)>,
+    zcode_guard: Option<String>,
 }
 
 /// 从环境解析三家 harness 的扫描输入（归属 key 的采集在扫描函数内做）
@@ -573,7 +577,26 @@ fn harness_input(home: Option<&std::ffi::OsStr>) -> HarnessInput {
 
     // 全部账号（不分 provider）的 api_key：harness 归属比对的账号侧快照。
     // 主 key 与每把额外 key 各自成一条目，命中任一即归该账号
-    for account in &crate::storage::load_settings().unwrap_or_default().accounts {
+    let settings = crate::storage::load_settings().unwrap_or_default();
+    if let Some(root) = &input.zcode_dir {
+        let guard = zcode_attribution::binding_guard(root);
+        input.zcode_bindings = zcode_attribution::bindings(&state_file_path(), root)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|binding| {
+                binding.active && zcode_attribution::valid_account(&settings, &binding.account)
+            })
+            .map(|binding| (binding.channel, binding.account, binding.since_ms))
+            .collect();
+        if !input.zcode_bindings.is_empty() {
+            if guard.is_some() && zcode_attribution::binding_guard(root) == guard {
+                input.zcode_guard = guard;
+            } else {
+                input.zcode_bindings.clear();
+            }
+        }
+    }
+    for account in &settings.accounts {
         if let Some(key) = crate::creds::load_api_key(&account.id)
             .ok()
             .flatten()

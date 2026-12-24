@@ -15,6 +15,7 @@ pub mod local_usage;
 pub mod migrate;
 pub mod provider;
 pub mod quota;
+pub mod quota_assistant;
 pub mod storage;
 pub mod update;
 

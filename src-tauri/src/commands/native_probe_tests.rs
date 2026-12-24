@@ -71,6 +71,7 @@ fn real_settings_health_probe() {
             query_local_token_history,
             get_panel_state,
             get_local_usage,
+            get_local_usage_preview,
             get_settings,
             list_accounts,
             get_credential_status,

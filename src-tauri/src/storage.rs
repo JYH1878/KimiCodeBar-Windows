@@ -105,6 +105,11 @@ impl Account {
 /// 应用设置（settings.json，snake_case）
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Settings {
+    #[serde(
+        default,
+        skip_serializing_if = "crate::quota_assistant::notifications::Preferences::is_default"
+    )]
+    pub quota_assistant: crate::quota_assistant::notifications::Preferences,
     /// 账号列表（面板页顺序 = 列表顺序）；旧版设置文件无此字段，读回空数组，
     /// 由 migrate::migrate_legacy_to_accounts 把旧单账号数据迁移为「账号 1」
     #[serde(default)]
@@ -166,16 +171,22 @@ pub struct Settings {
     /// Distinguishes overlapping logical work areas of monitors with different DPI.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub widget_monitor: Option<String>,
+    /// 拖到工作区左、右、顶部时预览并收起。旧版一直启用贴边。
+    #[serde(default = "default_widget_on", skip_serializing_if = "is_true")]
+    pub widget_auto_dock: bool,
+    /// 允许在悬浮组件的快捷菜单中关闭置顶。
+    #[serde(default = "default_widget_on", skip_serializing_if = "is_true")]
+    pub widget_always_on_top: bool,
     /// 悬浮球「全屏应用时自动隐藏」开关，默认开：开时全屏守卫命中藏球、退出恢复；
     /// 关时球常驻（守卫判定恒不隐藏，正被守卫藏着的球在下一周期恢复）。
     /// 判定口径见 fullscreen::widget_hide_decision（裸 QUNS=2 不藏）
-    #[serde(default = "default_widget_auto_hide")]
+    #[serde(default = "default_widget_on")]
     pub widget_auto_hide: bool,
     /// 悬浮球整体不透明度（0.3–1.0，默认 1.0），加载/保存时钳制
     #[serde(default = "default_widget_opacity")]
     pub widget_opacity: f64,
     /// 悬浮球中心数字口径：None/"auto" = 自动最紧张（已有窗口剩余最低者）、
-    /// "five_hour"、"weekly"；未知值按 auto 处理
+    /// "five_hour"、"weekly" 或 "monthly"。不可用时按 auto 处理。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub widget_center_metric: Option<String>,
     /// 悬浮球显示的账号 id；None = 自动选最紧张账号（有配额数据账号里
@@ -220,14 +231,19 @@ const fn default_widget_opacity() -> f64 {
     1.0
 }
 
-/// widget_auto_hide 缺省值：开（历史行为延续，旧 settings.json 缺字段按开读回）
-const fn default_widget_auto_hide() -> bool {
+/// Older installations had docking, always-on-top and full-screen hiding enabled.
+pub const fn default_widget_on() -> bool {
     true
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            quota_assistant: Default::default(),
             accounts: Vec::new(),
             login_method: None,
             refresh_interval_min: DEFAULT_REFRESH_INTERVAL_MIN,
@@ -246,6 +262,8 @@ impl Default for Settings {
             widget_enabled: false,
             widget_mode: WidgetMode::Ball,
             widget_monitor: None,
+            widget_auto_dock: true,
+            widget_always_on_top: true,
             widget_auto_hide: true,
             widget_opacity: 1.0,
             widget_center_metric: None,
@@ -312,6 +330,32 @@ impl Settings {
 
     /// 上移/下移一个位次（direction 仅取 -1 / +1 的符号，0 或越界为无操作）。
     /// 返回是否发生了移动
+    pub fn reorder_accounts(
+        &mut self,
+        original: &[String],
+        order: &[String],
+    ) -> Result<bool, String> {
+        if !self.accounts.iter().map(|account| &account.id).eq(original) {
+            return Err("account_order_changed".into());
+        }
+        let positions: std::collections::HashMap<_, _> = order
+            .iter()
+            .enumerate()
+            .map(|(position, id)| (id, position))
+            .collect();
+        if positions.len() != original.len()
+            || order.len() != original.len()
+            || !original.iter().all(|id| positions.contains_key(id))
+        {
+            return Err("invalid_account_order".into());
+        }
+        if order == original {
+            return Ok(false);
+        }
+        self.accounts.sort_by_key(|account| positions[&account.id]);
+        Ok(true)
+    }
+
     pub fn move_account(&mut self, account_id: &str, direction: i32) -> bool {
         let Some(index) = self.accounts.iter().position(|a| a.id == account_id) else {
             return false;
@@ -496,6 +540,7 @@ mod tests {
         let dir = use_temp_config_dir();
 
         let settings = Settings {
+            quota_assistant: Default::default(),
             accounts: vec![Account {
                 id: "acc-1".to_string(),
                 name: "账号 1".to_string(),
@@ -522,6 +567,8 @@ mod tests {
             // 顺手覆盖悬浮球七字段的落盘/读回（开启 + 非默认值往返一致）；
             // widget_auto_hide 存 false（非默认值才能证明键真的落盘往返）
             widget_enabled: true,
+            widget_auto_dock: false,
+            widget_always_on_top: false,
             widget_auto_hide: false,
             widget_opacity: 0.65,
             widget_mode: super::WidgetMode::Bar,
@@ -709,6 +756,8 @@ mod tests {
         assert!(!settings.widget_enabled);
         assert_eq!(settings.widget_mode, super::WidgetMode::Ball);
         assert!(settings.widget_monitor.is_none());
+        assert!(settings.widget_auto_dock);
+        assert!(settings.widget_always_on_top);
         // 全屏自动隐藏缺字段按默认 true 读回（历史行为延续）
         assert!(settings.widget_auto_hide);
         assert_eq!(settings.widget_opacity, 1.0);
@@ -727,6 +776,7 @@ mod tests {
         let dir = use_temp_config_dir();
 
         let settings = Settings {
+            quota_assistant: Default::default(),
             widget_enabled: true,
             widget_opacity: 0.55,
             widget_center_metric: Some("five_hour".to_string()),
@@ -766,6 +816,20 @@ mod tests {
     }
 
     #[test]
+    fn widget_auto_dock_preserves_an_explicit_opt_out_independently_of_fullscreen() {
+        let settings: Settings = serde_json::from_str(r#"{"widget_auto_dock":false}"#).unwrap();
+        assert!(!settings.widget_auto_dock);
+        assert!(settings.widget_auto_hide);
+        let saved = serde_json::to_value(settings).unwrap();
+        assert_eq!(saved["widget_auto_dock"], false);
+        assert!(saved.get("widget_always_on_top").is_none());
+        let defaults = serde_json::to_value(Settings::default()).unwrap();
+        assert!(defaults.get("widget_auto_dock").is_none());
+        assert!(defaults.get("widget_always_on_top").is_none());
+        assert!(Settings::default().widget_auto_dock);
+    }
+
+    #[test]
     fn settings_widget_auto_hide_default_and_false_roundtrip() {
         // 默认构造为 true（与旧 settings.json 缺字段读回一致）
         assert!(Settings::default().widget_auto_hide);
@@ -775,6 +839,7 @@ mod tests {
 
         // 显式 false 落盘往返一致
         let settings = Settings {
+            quota_assistant: Default::default(),
             widget_auto_hide: false,
             ..Default::default()
         };
@@ -829,7 +894,10 @@ mod tests {
         // 未保存时读取为 None
         assert!(load_cache(acc).is_none());
 
-        let quota = crate::quota::parse_usage(r#"{"usage":{"limit":"100","used":"30"}}"#).unwrap();
+        let quota = crate::quota::parse_usage(
+            r#"{"limits":[{"window":{"duration":300},"detail":{"limit":"100","used":"30"}}]}"#,
+        )
+        .unwrap();
         let cache = CachedQuota {
             quota,
             fetched_at: 1_900_000_000,
@@ -845,9 +913,9 @@ mod tests {
         let loaded = load_cache(acc).expect("应能读回缓存");
         assert_eq!(loaded.fetched_at, 1_900_000_000);
         assert!(loaded.monthly.is_none());
-        let weekly = loaded.quota.weekly.as_ref().expect("weekly 应存在");
-        assert_eq!(weekly.limit, 100.0);
-        assert!((weekly.percent_remaining - 70.0).abs() < 1e-9);
+        let five = loaded.quota.five_hour.as_ref().unwrap();
+        assert_eq!(five.limit, 100.0);
+        assert!((five.percent_remaining - 70.0).abs() < 1e-9);
 
         // 覆盖写入
         save_cache(
@@ -905,6 +973,7 @@ mod tests {
             total_pct: 16.12,
             kimi_pct: 11.12,
             code_pct: 5.0,
+            breakdown_unavailable: false,
             reset_time: Some("2026-08-01T00:00:00Z".to_string()),
         };
         save_cache(
@@ -1047,6 +1116,50 @@ mod tests {
         assert!(settings.rename_account("no-such-id", "x").is_err());
         // 失败不改名
         assert_eq!(settings.account(&a.id).unwrap().name, "主号");
+    }
+
+    #[test]
+    fn complete_account_order_rejects_stale_ids_and_survives_reload() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let dir = use_temp_config_dir();
+        let mut settings = Settings::default();
+        let a = settings.add_account(Some("A"), "kimi").unwrap().id;
+        let b = settings.add_account(Some("B"), "glm").unwrap().id;
+        let c = settings.add_account(Some("C"), "deepseek").unwrap().id;
+        let original = vec![a.clone(), b.clone(), c.clone()];
+        assert!(settings
+            .reorder_accounts(&original, &[c.clone(), a.clone(), a.clone()])
+            .is_err());
+        assert!(settings
+            .reorder_accounts(&original[..2], &original[..2])
+            .is_err());
+        assert_eq!(
+            settings
+                .accounts
+                .iter()
+                .map(|a| a.id.clone())
+                .collect::<Vec<_>>(),
+            original
+        );
+        let reversed = vec![c, b, a];
+        assert!(settings.reorder_accounts(&original, &reversed).unwrap());
+        assert!(settings.reorder_accounts(&original, &reversed).is_err());
+        assert!(!settings.reorder_accounts(&reversed, &reversed).unwrap());
+        save_settings(&settings).unwrap();
+        let mut reloaded = load_settings().unwrap();
+        assert!(reloaded
+            .accounts
+            .iter()
+            .map(|entry| &entry.id)
+            .eq(&reversed));
+
+        let added = reloaded.add_account(Some("D"), "kimi").unwrap().id;
+        assert!(reloaded.reorder_accounts(&reversed, &original).is_err());
+        let mut expanded = reversed.clone();
+        expanded.push(added);
+        reloaded.remove_account(&reversed[0]).unwrap();
+        assert!(reloaded.reorder_accounts(&expanded, &expanded).is_err());
+        cleanup(&dir);
     }
 
     #[test]

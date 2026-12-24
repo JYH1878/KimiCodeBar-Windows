@@ -47,6 +47,9 @@ pub struct MonthlyInfo {
     pub kimi_pct: f64,
     /// 其中 Code 已用百分比
     pub code_pct: f64,
+    /// 不知道分项时仍可展示真实总量，但不能把缺失的分项当作零。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub breakdown_unavailable: bool,
     /// 月度重置时间（expireTime 原样字符串）；可能缺失
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub reset_time: Option<String>,
@@ -146,8 +149,7 @@ pub async fn fetch_membership_level(token: &str) -> Option<String> {
 }
 
 /// 解析 GetSubscription 响应为会员等级字符串（纯函数，便于单测）。
-/// 优先 subscription.goods.membershipLevel（LEVEL_* 枚举，与旧 usages 口径一致），
-/// 缺失时回退 goods.title（官方档位名）；容忍 data 包裹层与 snake_case 别名；
+/// 优先服务端正式档名。新老套餐可能复用枚举，只有缺少标题时才回退旧档位。
 /// subscription 整体缺失（免费/未订阅或接口再改版）返回 None。
 pub fn parse_membership_level(body: &str) -> Option<String> {
     let value: serde_json::Value = serde_json::from_str(body).ok()?;
@@ -156,11 +158,18 @@ pub fn parse_membership_level(body: &str) -> Option<String> {
         .get("data")
         .filter(|d| d.is_object())
         .unwrap_or(&value);
-    let goods = root.get("subscription")?.get("goods")?.as_object()?;
-    pick_str(goods, &["membershipLevel", "membership_level"])
-        .or_else(|| pick_str(goods, &["title"]))
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
+    let subscription = root.get("subscription")?;
+    if root.get("subscribed").and_then(|v| v.as_bool()) == Some(false)
+        || subscription.get("active").and_then(|v| v.as_bool()) == Some(false)
+    {
+        return None;
+    }
+    let goods = subscription.get("goods")?.as_object()?;
+    ["title", "membershipLevel", "membership_level"]
+        .into_iter()
+        .filter_map(|name| goods.get(name)?.as_str().map(str::trim))
+        .find(|value| !value.is_empty())
+        .map(str::to_owned)
 }
 
 /// 网页端 Connect-RPC POST 公共骨架：建 client、带齐鉴权头、发 `{}` body、
@@ -264,18 +273,17 @@ pub fn parse_subscription_stats(body: &str) -> Result<MonthlyInfo, WebError> {
         ],
     )
     .ok_or_else(|| WebError::Parse("缺少 amountUsedRatio".to_string()))?;
-    // code 比例缺失/非法时按 0 处理：Kimi 部分即为总量
-    let code_ratio =
-        pick_ratio(balance, &["kimiCodeUsedRatio", "kimi_code_used_ratio"]).unwrap_or(0.0);
+    let code_ratio = pick_ratio(balance, &["kimiCodeUsedRatio", "kimi_code_used_ratio"]);
 
     let total_pct = ratio_to_pct(total_ratio);
-    let code_pct = ratio_to_pct(code_ratio);
+    let code_pct = ratio_to_pct(code_ratio.unwrap_or(0.0));
     let reset_time = pick_str(balance, &["expireTime", "expire_time"])
         .filter(|s| !s.is_empty())
         .map(str::to_string);
 
     Ok(MonthlyInfo {
         total_pct,
+        breakdown_unavailable: code_ratio.is_none() || code_pct > total_pct,
         kimi_pct: (total_pct - code_pct).max(0.0),
         code_pct,
         reset_time,
@@ -522,9 +530,15 @@ fn pick_ratio(obj: &serde_json::Map<String, serde_json::Value>, keys: &[&str]) -
 }
 
 /// ratio → 百分比：≤1 视为小数（×100），>1 原样视为百分数
-fn ratio_to_pct(ratio: f64) -> f64 {
+pub(crate) fn ratio_to_pct(ratio: f64) -> f64 {
     if ratio <= 1.0 {
-        ratio * 100.0
+        // Avoid 0.55 * 100 turning an exact 45% remaining into a false low.
+        let pct = ratio * 100.0;
+        if (pct - pct.round()).abs() <= 1e-12 {
+            pct.round()
+        } else {
+            pct
+        }
     } else {
         ratio
     }
@@ -801,10 +815,7 @@ mod tests {
     #[test]
     fn membership_level_from_goods() {
         let body = r#"{"subscription":{"subscriptionId":"***","goods":{"id":"g1","title":"Allegretto","durationDays":30,"membershipLevel":"LEVEL_INTERMEDIATE"},"currentEndTime":"2026-10-01T00:00:00Z","status":"STATUS_ACTIVE","active":true},"balances":[],"subscribed":true,"capabilities":[]}"#;
-        assert_eq!(
-            parse_membership_level(body).as_deref(),
-            Some("LEVEL_INTERMEDIATE")
-        );
+        assert_eq!(parse_membership_level(body).as_deref(), Some("Allegretto"));
     }
 
     #[test]
@@ -817,8 +828,7 @@ mod tests {
     }
 
     #[test]
-    fn membership_level_falls_back_to_goods_title() {
-        // membershipLevel 缺失时回退官方档位名 title
+    fn membership_title_without_legacy_enum() {
         let body = r#"{"subscription":{"goods":{"title":"Allegro"}}}"#;
         assert_eq!(parse_membership_level(body).as_deref(), Some("Allegro"));
     }

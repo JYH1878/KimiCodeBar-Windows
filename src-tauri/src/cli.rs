@@ -104,7 +104,8 @@ async fn fetch_status() -> Result<String, (i32, String)> {
     // 凭证解析顺序：环境变量 KIMI_API_KEY（非空）→ 第一个账号的 keyring / OAuth 存储凭证
     let env = env_token("KIMI_API_KEY");
     // 环境变量是 Kimi 专用旁路：用了它就不按账号 provider 分派
-    let use_glm = env.is_none() && first_account.as_ref().is_some_and(|a| a.provider == "glm");
+    let from_env = env.is_some();
+    let use_glm = !from_env && first_account.as_ref().is_some_and(|a| a.provider == "glm");
     let token = match env {
         Some(token) => token,
         None => {
@@ -134,7 +135,7 @@ async fn fetch_status() -> Result<String, (i32, String)> {
         }
     };
 
-    let quota = if use_glm {
+    let mut quota = if use_glm {
         kimicodebar::glm::client::GlmClient::new()
             .fetch_quota(
                 &token,
@@ -152,8 +153,13 @@ async fn fetch_status() -> Result<String, (i32, String)> {
     // 月度总量是可选增强：无网页凭证或拉取失败都退化为 null，不影响主结果。
     // 新体系（refresh_token）优先自动续期；旧体系 kimi-auth / 环境变量直接当 Bearer 用。
     // GLM 无月度概念，直接输出 null。
-    let account_id = first_account.as_ref().map(|a| a.id.as_str());
-    let monthly = if use_glm {
+    let account_id = first_account
+        .as_ref()
+        .filter(|_| !from_env)
+        .map(|a| a.id.as_str());
+    let monthly = if let Some(total) = quota.usage_monthly.take() {
+        Some(total)
+    } else if use_glm || quota.business {
         None
     } else {
         match web_monthly(account_id).await {
@@ -314,6 +320,7 @@ mod tests {
                 remaining: 70.0,
                 reset_time: None,
                 percent_remaining: 70.0,
+                ..Default::default()
             }),
             total: Some(TotalQuotaInfo {
                 limit: 500.0,
@@ -399,6 +406,7 @@ mod tests {
             total_pct: 25.0,
             kimi_pct: 20.0,
             code_pct: 5.0,
+            breakdown_unavailable: false,
             reset_time: None,
         };
         let json = success_json(sample_quota(), Some(monthly), 42);

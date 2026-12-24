@@ -52,7 +52,7 @@ async fn never<T>(live: Arc<AtomicUsize>) -> T {
 
 fn quota(level: Option<&str>) -> KimiQuota {
     KimiQuota {
-        weekly: Some(QuotaDetail {
+        five_hour: Some(QuotaDetail {
             percent_remaining: 42.0,
             ..Default::default()
         }),
@@ -66,6 +66,7 @@ fn monthly_info(total_pct: f64) -> MonthlyInfo {
         total_pct,
         kimi_pct: total_pct,
         code_pct: 0.0,
+        breakdown_unavailable: false,
         reset_time: None,
     }
 }
@@ -120,7 +121,7 @@ impl FetchSteps for Scripted {
         Box::pin(async move {
             match script {
                 QuotaScript::Ok | QuotaScript::OkWithLevel => {
-                    let level = (script == QuotaScript::OkWithLevel).then_some("LEVEL_ADVANCED");
+                    let level = (script == QuotaScript::OkWithLevel).then_some("Allegro");
                     FetchOutcome::Success(Box::new((quota(level), 1_800_000_000, "{}".to_string())))
                 }
                 QuotaScript::Stuck => never(live).await,
@@ -377,6 +378,130 @@ fn outcomes(
     }
 }
 
+#[test]
+fn personal_web_title_cannot_replace_a_cached_business_subscription() {
+    let mut q = quota(Some("Business"));
+    q.business = true;
+    let mut inner = inner_with(
+        "business",
+        AccountRuntime {
+            last_quota: Some((q, 1_800_000_000)),
+            quota_fetch: QuotaFetchStatus::Failed,
+            ..Default::default()
+        },
+    );
+    let update = AccountUpdate::Membership {
+        account_id: "business".into(),
+        level: "Plus".into(),
+    };
+    apply_update(&mut inner, update, 1_800_000_300, &mut HashMap::new());
+    assert_eq!(
+        inner.accounts["business"]
+            .last_quota
+            .as_ref()
+            .unwrap()
+            .0
+            .membership_level
+            .as_deref(),
+        Some("Business")
+    );
+}
+
+/// Follow a short burst through the actual refresh, cache, history and snapshot paths.
+#[test]
+fn personal_burst_preserves_an_independent_monthly_reading_and_only_forecasts_five_hours() {
+    use kimicodebar::quota::parse_usage;
+    use kimicodebar::quota_assistant::Ledger;
+    let _guard = EXTRA_KEY_ENV_LOCK.lock().unwrap();
+    let id = "test-current-kimi";
+    let (dir, service) = setup_extra_key_env(vec![account(id, "kimi")]);
+    let now = now_unix();
+    let mut inner = Inner::default();
+    let stamp = |at| {
+        chrono::DateTime::from_timestamp(at, 0)
+            .unwrap()
+            .to_rfc3339()
+    };
+    let reset = stamp(now + 6559);
+    let month_reset = stamp(now + 2512169);
+    for (ago, five, month) in [
+        (1387, 0., 0.0077),
+        (423, 0., 0.0077),
+        (243, 0.08, 0.0144),
+        (0, 0.09, 0.0149),
+    ] {
+        let at = now - ago;
+        let body = serde_json::json!({
+            "usage":{"used":"100","limit":"100"},
+            "usages":{
+                "limit_5h":{"used_ratio":five,"reset_time":reset},
+                "limit_month_total":{"used_ratio":month,"reset_time":month_reset},
+                "limit_month_code":{"used_ratio":month,"reset_time":month_reset}
+            }
+        })
+        .to_string();
+        let parsed = parse_usage(&body).unwrap();
+        let (p, ok) = apply_outcomes(
+            &mut inner,
+            vec![outcomes(
+                id,
+                FetchOutcome::Success(Box::new((parsed, at, body))),
+                MonthlyOutcome::NoToken,
+            )],
+            at,
+        );
+        assert!(ok && !p.loading && !p.accounts[0].low_warning);
+        if ago == 0 {
+            let acc = &p.accounts[0];
+            assert!(acc.quota.as_ref().unwrap().weekly.is_none());
+            assert_eq!(acc.estimates.len(), 2);
+            let short = acc
+                .estimates
+                .iter()
+                .find(|e| e.kind == WindowKind::FiveHour)
+                .unwrap();
+            assert!(short.rate_pph.is_some() && !short.before_reset);
+            let budget = acc
+                .estimates
+                .iter()
+                .find(|e| e.kind == WindowKind::Monthly)
+                .unwrap();
+            assert!((budget.daily_budget_pct.unwrap() - 3.388).abs() < 0.001);
+            assert!(budget.rate_pph.is_none() && budget.exhaust_at.is_none());
+        }
+    }
+    let cache = storage::load_cache(id).unwrap();
+    assert!(cache.quota.weekly.is_none() && cache.monthly.is_none());
+    assert!(cache.quota.usage_monthly.is_some());
+    let history = history::HistoryStore::load(id);
+    assert!(history
+        .points()
+        .iter()
+        .all(|p| p.weekly.is_none() && p.monthly.is_some()));
+    assert_eq!(history.points().len(), 4);
+    assert_eq!(Ledger::load(id).estimates(now, 300).len(), 1);
+
+    // The same numeric limit and reset do not make a percentage series comparable to a count.
+    let old = serde_json::json!({"limits":[{"window":{"duration":300},"detail":{
+        "limit":"100","used":"60","resetTime":reset
+    }}]})
+    .to_string();
+    let (next, _) = apply_outcomes(
+        &mut inner,
+        vec![outcomes(
+            id,
+            FetchOutcome::Success(Box::new((parse_usage(&old).unwrap(), now, old))),
+            MonthlyOutcome::NoToken,
+        )],
+        now,
+    );
+    let e = &next.accounts[0].estimates[0];
+    assert_eq!(e.sample_count, 1);
+    assert!(e.rate_pph.is_none() && !e.before_reset);
+    assert!(next.accounts[0].monthly.is_none());
+    cleanup_extra_key_env(&dir, &service, &[id]);
+}
+
 /// 所有分支都复位 loading；失败保留旧值与成功时间，只追加错误文案与类别
 #[test]
 fn apply_resets_loading_and_keeps_last_success_on_failure() {
@@ -424,7 +549,7 @@ fn apply_resets_loading_and_keeps_last_success_on_failure() {
             runtime
                 .last_quota
                 .as_ref()
-                .map(|(q, at)| (q.weekly.as_ref().map(|w| w.percent_remaining), *at)),
+                .map(|(q, at)| (q.five_hour.as_ref().map(|w| w.percent_remaining), *at)),
             Some((Some(42.0), 1_700_000_000)),
             "分支 {index}：失败保留旧值与成功时间"
         );
@@ -604,7 +729,7 @@ async fn stuck_source_does_not_block_others_and_results_deliver_first() {
     assert_eq!(
         fast.quota
             .as_ref()
-            .and_then(|q| q.weekly.as_ref())
+            .and_then(|q| q.five_hour.as_ref())
             .map(|w| w.percent_remaining),
         Some(42.0)
     );
@@ -781,7 +906,7 @@ async fn caps_decide_which_requests_are_sent() {
             .quota
             .as_ref()
             .and_then(|q| q.membership_level.as_deref()),
-        Some("LEVEL_ADVANCED")
+        Some("Allegro")
     );
 
     cleanup_extra_key_env(&dir, &service, &["k-kimi", "g-glm", "d-deepseek"]);
@@ -979,7 +1104,7 @@ async fn healthy_account_delivers_before_blocked_peer_releases() {
     assert_eq!(
         fast.quota
             .as_ref()
-            .and_then(|q| q.weekly.as_ref())
+            .and_then(|q| q.five_hour.as_ref())
             .map(|w| w.percent_remaining),
         Some(42.0)
     );
@@ -1042,7 +1167,7 @@ async fn quota_delivers_before_same_account_monthly_or_membership_releases() {
         state.snapshot().accounts[0]
             .quota
             .as_ref()
-            .and_then(|q| q.weekly.as_ref())
+            .and_then(|q| q.five_hour.as_ref())
             .map(|w| w.percent_remaining),
         Some(42.0)
     );

@@ -36,6 +36,8 @@ html, body, #root {
 }
 
 .widget {
+  --stage-width: 96px;
+  --stage-height: 96px;
   width: 100%;
   height: 100%;
   pointer-events: auto;
@@ -47,7 +49,16 @@ html, body, #root {
   font-variant-numeric: tabular-nums;
 }
 
-.widget.press, .widget.drag { cursor: grabbing; }
+.widget[aria-busy="true"] { cursor: progress; }
+.widget.press, .widget[data-phase="dragging"] { cursor: grabbing; }
+
+/* WebView2 can briefly report the old drag viewport after the HWND has
+   already resized. Keep both slide layers in the target coordinate space. */
+.view-rail { --stage-width: 176px; --stage-height: 108px; }
+.view-rail.compact-bar { --stage-width: 192px; --stage-height: 40px; }
+.view-rail.compact-bar:is(.from-left, .from-right) { --stage-height: 88px; }
+.view-dock { --stage-width: 12px; --stage-height: 88px; }
+.view-dock.from-top { --stage-width: 88px; --stage-height: 12px; }
 
 .widget:focus-visible {
   outline: 2px solid var(--orbit-accent);
@@ -59,27 +70,80 @@ html, body, #root {
   position: relative;
   display: grid;
   place-items: center;
+  width: var(--stage-width);
+  height: var(--stage-height);
+  pointer-events: auto;
+  overflow: hidden;
+}
+
+/* The live drag frame includes extra padding for a corner preview, even
+   when the compact bar has just entered a side's magnetic range. */
+.widget[data-phase="dragging"] .widget-stage { width: 100%; height: 100%; }
+
+.widget-body {
+  display: grid;
+  place-items: center;
   width: 100%;
   height: 100%;
-  pointer-events: auto;
-  animation: widget-enter 200ms var(--orbit-ease) both;
+  container-type: size;
 }
+
+/* Keep the 40px bar compact even inside a larger transparent animation frame. */
+.compact-bar .widget-body { height: 40px; }
+.widget[data-phase="details"] .widget-body { animation: widget-enter 200ms var(--orbit-ease) both; }
 
 .widget-surface, .widget-strip, .orbit-account, .dock-origin-hit {
   pointer-events: auto;
 }
 
-.dock-origin-hit {
+.dock-origin-hit, .edge-strip {
   position: absolute;
-  z-index: 2;
   width: 12px;
   height: 88px;
   background: transparent;
 }
 
-.from-left .dock-origin-hit { left: 0; top: 10px; }
-.from-right .dock-origin-hit { right: 0; top: 10px; }
-.from-top .dock-origin-hit { left: 44px; top: 0; width: 88px; height: 12px; }
+.dock-origin-hit { z-index: 2; }
+.from-top :is(.dock-origin-hit, .edge-strip) { width: 88px; height: 12px; }
+.view-dock .edge-strip { width: 100%; height: 100%; }
+.compact-bar:is(.from-left, .from-right) .dock-origin-hit::before {
+  content: "";
+  position: absolute;
+  top: 24px;
+  height: 40px;
+  width: 8px;
+  left: 100%;
+}
+.compact-bar.from-right .dock-origin-hit::before { left: -8px; }
+
+/* Move the live surfaces along the selected edge. Only the body dims while
+   previewing. No window resize or layout animation runs on individual frames. */
+.from-left { --exit-x: -100%; --exit-y: 0px; --strip-x: -20px; --strip-y: 0px; }
+.from-right { --exit-x: 100%; --exit-y: 0px; --strip-x: 20px; --strip-y: 0px; }
+.from-top { --exit-x: 0px; --exit-y: -100%; --strip-x: 0px; --strip-y: -20px; }
+.widget[data-phase="dragging"]:is(.from-left, .from-right, .from-top) .widget-body { opacity: .5; }
+.widget[data-phase="dragging"] .edge-strip { pointer-events: none; }
+.widget[data-phase="docking"] .widget-body { animation: widget-stow 500ms both; }
+.widget[data-phase="docking"] .edge-strip { animation: strip-return 500ms both; }
+.widget[data-phase="revealing"] .widget-body { animation: widget-return 500ms both; }
+.widget[data-phase="revealing"] .edge-strip { animation: strip-stow 500ms both; }
+
+@keyframes widget-stow {
+  0% { transform: translate(var(--offset-x), var(--offset-y)); animation-timing-function: cubic-bezier(.33,.99,.63,1); }
+  40%, 100% { transform: translate(var(--exit-x), var(--exit-y)); visibility: hidden; }
+}
+@keyframes strip-return {
+  0%, 60% { transform: translate(var(--strip-x), var(--strip-y)); animation-timing-function: cubic-bezier(.37,.97,1,1); }
+  100% { transform: translate(0, 0); }
+}
+@keyframes strip-stow {
+  0% { transform: translate(0, 0); animation-timing-function: cubic-bezier(.46,.86,.61,1); }
+  40%, 100% { transform: translate(var(--strip-x), var(--strip-y)); visibility: hidden; }
+}
+@keyframes widget-return {
+  0%, 60% { transform: translate(var(--exit-x), var(--exit-y)); animation-timing-function: cubic-bezier(.53,.9,.86,1); }
+  100% { transform: translate(0, 0); }
+}
 
 @keyframes widget-enter {
   from { opacity: 0; }
@@ -323,7 +387,11 @@ html, body, #root {
   gap: 6px;
 }
 
-/* The native compact mode currently provides a 192?40 window. */
+.dual-rail[data-count="3"] { padding-block: 5px; gap: 1px; }
+.dual-rail[data-count="3"] .rail-reset { display: none; }
+.dual-rail[data-count="3"] .rail-header { -webkit-line-clamp: 1; }
+
+/* Compact bar inside the 192×40 content box. */
 @container (max-height: 60px) {
   .dual-rail {
     height: 100%;
@@ -344,6 +412,8 @@ html, body, #root {
     text-overflow: ellipsis;
   }
   .rail-header-status { display: flex; }
+  .dual-rail[data-count="3"] { padding-block: 1px; gap: 0; grid-template-rows: repeat(3, minmax(0,1fr)); }
+  .dual-rail[data-count="3"] .rail-header { display: none; }
   .rail-row { line-height: 11px; }
   .rail-value { font-size: 11px; }
 }
@@ -418,7 +488,7 @@ html, body, #root {
 .from-top .dock-alert { inset: 0 auto 0 0; }
 .from-top .dock-balance { width: 36px; height: 4px; }
 
-/* Browser preview frames match the proposed logical window sizes. */
+/* Browser preview uses the same logical sizes as the desktop. */
 .wb-preview body { background: #293443; }
 .wb-preview[data-theme="light"] body { background: #e2e8ef; }
 .wb-preview.wb-dark body { background: #232a35; }
@@ -430,16 +500,14 @@ html, body, #root {
 }
 
 .wb-preview #root { display: grid; place-items: center; }
-.wb-preview .widget { width: 96px; height: 96px; cursor: pointer; }
-.wb-preview .view-rail { width: 176px; height: 108px; }
-.wb-preview .view-dock { width: 12px; height: 88px; }
-.wb-preview .view-dock.from-top { width: 88px; height: 12px; }
+.wb-preview .widget { width: var(--stage-width); height: var(--stage-height); cursor: pointer; }
 .wb-preview .from-left { justify-self: start; }
 .wb-preview .from-right { justify-self: end; }
 .wb-preview .from-top { align-self: start; }
 
 @media (prefers-reduced-motion: reduce) {
-  .widget-stage { animation: none; }
+  .widget[data-phase] :is(.widget-body, .edge-strip) { animation: none; }
+  .widget[data-phase="revealing"] .edge-strip, .widget[data-phase="docking"] .widget-body { visibility: hidden; }
   .widget :is(.widget-surface, .widget-strip, .orbit-ring-fill, .rail-fill, .dock-fill) { transition: none; }
   .widget.press :is(.widget-surface, .widget-strip) { transform: none; }
 }

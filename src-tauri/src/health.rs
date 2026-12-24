@@ -94,6 +94,8 @@ pub struct AccountHealth {
 pub struct DataHealth {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub history_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zcode: Option<crate::local_usage::zcode_attribution::Status>,
     /// 生成时刻（epoch 秒），前端换算「多久以前」的基准
     pub now: i64,
     /// 是否有一轮刷新在进行中
@@ -163,6 +165,7 @@ pub fn build_health(
     };
     DataHealth {
         history_bytes: None,
+        zcode: None,
         now,
         loading,
         accounts: accounts

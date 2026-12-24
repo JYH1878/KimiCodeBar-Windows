@@ -54,6 +54,7 @@ sha2 = "0.10"
 # Win32_Storage_FileSystem，见 local_usage/tail.rs）。
 # 复用依赖树中已有的 windows-sys，仅启用所需 feature。
 [target.'cfg(windows)'.dependencies]
+tauri-winrt-notification = "0.7.3"
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Globalization",

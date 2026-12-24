@@ -1,10 +1,10 @@
 // 「本地 Token 消耗」卡：Rust 真实扫描样本经 getLocalUsage()（invoke）进入真实组件。
-// 盯的是实测零规则——0 只有在覆盖完整时才照常显示，否则是「≥N」或「—」。
+// 只有覆盖完整时才显示实测 0，未确认的零值显示「—」。
 import { render, screen } from "@testing-library/react";
 import { beforeEach, describe, expect, it } from "vitest";
 import i18n from "../i18n";
 import type { LocalUsageStats } from "../types";
-import { getLocalUsage } from "../ipc";
+import { getLocalUsage, getLocalUsagePreview } from "../ipc";
 import { LocalUsageCard, localTokensText } from "./LocalUsageCard";
 import { localScanFixture } from "../test/fixtures";
 import { routeInvoke, tauriMocks } from "../test/tauri";
@@ -16,12 +16,12 @@ beforeEach(async () => {
 });
 
 describe("localTokensText（实测零规则）", () => {
-  it("覆盖完整照常显示；覆盖不完整写 ≥N 或 —；缺省 / null 保持原样", () => {
+  it("覆盖完整照常显示；覆盖不完整保留已知值，零用 —；缺省 / null 保持原样", () => {
     expect(localTokensText(0, true)).toBe("0");
     expect(localTokensText(0, false)).toBe("—");
-    expect(localTokensText(450, false)).toBe("≥450");
+    expect(localTokensText(450, false)).toBe("450");
     // 1.45 的双精度值略小于 1.45，一位小数显示为 1.4（不是五入）
-    expect(localTokensText(1_460_000, false)).toBe("≥1.5M");
+    expect(localTokensText(1_460_000, false)).toBe("1.5M");
     // 旧版本后端 / 还没完成过扫描：没有实测标记，不替它下结论
     expect(localTokensText(0, null)).toBe("0");
     expect(localTokensText(0, undefined)).toBe("0");
@@ -50,13 +50,13 @@ describe("本地 Token 消耗卡", () => {
     expect(screen.queryByText(t("localUsage.partialHint"))).toBeNull();
   });
 
-  it("有来源没读到：数字写成下界，并说明可能偏小", async () => {
+  it("有来源没读到：保留已知数值，用可访问图标提示", async () => {
     routeInvoke({ get_local_usage: () => localScanFixture.partial.lower_bound });
     const stats = await getLocalUsage("acc-partial");
     const { container } = render(<LocalUsageCard stats={stats} />);
-    expect(container.querySelector(".local-tokens")?.textContent).toBe("≥450");
-    expect(container.textContent).toContain(t("localUsage.yesterday", { tokens: "≥900" }));
-    expect(screen.getByText(t("localUsage.partialHint"))).toBeTruthy();
+    expect(container.querySelector(".local-tokens")?.textContent).toBe("450");
+    expect(container.textContent).toContain(t("localUsage.yesterday", { tokens: "900" }));
+    expect(screen.getByRole("img", { name: t("localUsage.partialHint") })).toBeTruthy();
   });
 
   it("下界为 0：显示「—」而不是 0", () => {
@@ -78,12 +78,31 @@ describe("本地 Token 消耗卡", () => {
     expect(screen.queryByText(t("localUsage.partialHint"))).toBeNull();
   });
 
-  it("还没加载、或从没扫描过：整卡不渲染", () => {
-    const { container } = render(<LocalUsageCard stats={null} />);
-    expect(container.querySelector(".local-usage-card")).toBeNull();
-    const never: LocalUsageStats = { ...localScanFixture.coverage_ok.active_today, last_scan_at: null };
-    const { container: second } = render(<LocalUsageCard stats={never} />);
-    expect(second.querySelector(".local-usage-card")).toBeNull();
+  it("首次扫描期间先显示已入账数据，结束后才显示实测 0", async () => {
+    const saved = { ...localScanFixture.coverage_ok.quiet_today, last_scan_at: null, measured: false };
+    routeInvoke({ get_local_usage_preview: () => ({ a: saved }) });
+    const { container, rerender } = render(<LocalUsageCard stats={null} />);
+    expect(screen.getByText(t("localUsage.title"))).toBeTruthy();
+    expect(screen.getByRole("status").textContent).toBe("统计中…");
+    expect(container.querySelector(".local-tokens")).toBeNull();
+    const rows = await getLocalUsagePreview(["a"]);
+    expect(tauriMocks().invoke).toHaveBeenCalledWith("get_local_usage_preview", { accountIds: ["a"] });
+    rerender(<LocalUsageCard stats={{ ...rows.a, preview: true }} />);
+    expect(container.querySelector(".local-tokens")?.textContent).toBe("—");
+    expect(container.textContent).toContain(t("localUsage.yesterday", { tokens: "900" }));
+    expect(screen.getByRole("status").textContent).toBe("统计中…");
+    expect(container.querySelector(".local-usage-warning")).toBeNull();
+    rerender(<LocalUsageCard stats={localScanFixture.coverage_ok.quiet_today} />);
+    expect(screen.queryByRole("status")).toBeNull();
+    expect(container.querySelector(".local-tokens")?.textContent).toBe("0");
+  });
+
+  it("读取失败或扫描没有有效结果时不隐藏卡片、不报零、不一直加载", () => {
+    const { container, rerender } = render(<LocalUsageCard stats={undefined} />);
+    expect(screen.getByRole("status").textContent).toBe("暂不可用");
+    rerender(<LocalUsageCard stats={{ ...localScanFixture.coverage_ok.active_today, last_scan_at: null }} />);
+    expect(screen.getByRole("status").textContent).toBe("暂不可用");
+    expect(container.querySelector(".local-tokens")).toBeNull();
   });
 });
 
@@ -107,5 +126,5 @@ it("shows unresolved pairing as an estimate and keeps zero unknown", () => {
   const { container } = render(<LocalUsageCard stats={stats} />);
   expect(container.querySelector(".local-tokens")?.textContent).toBe("≈450");
   expect(container.textContent).toContain(t("localUsage.yesterday", { tokens: "—" }));
-  expect(screen.getByText(t("localUsage.pairingHint"))).toBeTruthy();
+  expect(screen.getByRole("img", { name: t("localUsage.pairingHint") })).toBeTruthy();
 });
