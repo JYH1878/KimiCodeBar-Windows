@@ -82,10 +82,10 @@ pub struct AppSettings {
     #[serde(default)]
     pub theme: Option<String>,
     /// 面板背景图片文件名（存于配置目录），None 表示无自定义背景
-    #[serde(default)]
+    #[serde(skip_deserializing)]
     pub background_image: Option<String>,
     /// 预设背景 id（night / aurora / violet / ember），None 表示未选；生效时优先于 image
-    #[serde(default)]
+    #[serde(skip_deserializing)]
     pub background_preset: Option<String>,
     /// 额外扫描目录（实验性，issue #57 上半）：远程 Kimi Code home 列表
     /// （绝对路径或 \\ 开头的 UNC），本地消耗统计纳入扫描；
@@ -116,13 +116,13 @@ pub struct AppSettings {
     pub widget_account_id: Option<String>,
     /// 悬浮球窗口位置 x（逻辑像素）。仅后端拖拽命令落盘：save_settings 不透传
     /// （merge_settings_with_disk 保留磁盘值，防伪造与旧值覆盖）；前端保存时不传
-    #[serde(default)]
+    #[serde(skip_deserializing)]
     pub widget_x: Option<f64>,
     /// 悬浮球窗口位置 y（逻辑像素）。落盘规则同 widget_x
-    #[serde(default)]
+    #[serde(skip_deserializing)]
     pub widget_y: Option<f64>,
     /// 悬浮球贴边状态：None = 自由悬浮、"left"/"right"/"top" = 贴边细条。落盘规则同 widget_x
-    #[serde(default)]
+    #[serde(skip_deserializing)]
     pub widget_dock_edge: Option<String>,
 }
 
@@ -3256,6 +3256,7 @@ mod tests {
         (dir, service)
     }
 
+    #[allow(clippy::disallowed_methods)]
     pub(super) fn cleanup_extra_key_env(
         dir: &std::path::Path,
         service: &str,
@@ -3946,6 +3947,31 @@ mod tests {
     }
 
     // ---- save_settings 后端专属字段防篡改（背景 / 悬浮球位置）----
+
+    #[test]
+    fn managed_settings_are_output_only_at_the_ipc_boundary() {
+        let dto = AppSettings::from(storage::Settings {
+            background_image: Some("background.png".into()),
+            background_preset: Some("night".into()),
+            widget_x: Some(12.0),
+            widget_y: Some(34.0),
+            widget_dock_edge: Some("top".into()),
+            ..Default::default()
+        });
+        let response = serde_json::to_value(dto).unwrap();
+        let request = serde_json::from_value::<AppSettings>(response.clone()).unwrap();
+        let received = serde_json::to_value(request).unwrap();
+        for key in [
+            "background_image",
+            "background_preset",
+            "widget_x",
+            "widget_y",
+            "widget_dock_edge",
+        ] {
+            assert!(!response[key].is_null(), "{key}");
+            assert!(received[key].is_null(), "{key}");
+        }
+    }
 
     #[test]
     fn save_settings_merge_keeps_backend_only_fields_off_disk() {

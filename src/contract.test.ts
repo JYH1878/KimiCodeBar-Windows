@@ -1,7 +1,10 @@
 // 契约对照：src/types.ts 声明的每个字段，Rust 实际序列化出的样本里都要有（反之亦然）。
-// 键清单逐条抄自 src/types.ts——Rust 侧增删字段 → 重新生成样本 → 这里失败 → 必须同步契约类型。
 import { describe, expect, it } from "vitest";
-import type { DataHealth, PanelState, ScanHealth } from "./types";
+import type {
+  AccountHealth, AccountPanel, DataHealth, ErrorCategory, HealthProvider, HealthState,
+  KindCount, LineCounts, LocalSourceHealth, LocalSourceState, LocalUsageStats, PanelState,
+  ProviderCaps, ScanHealth, ScanStatus, SourceHealth, UnassignedSummary,
+} from "./types";
 import {
   dataHealthFixture,
   localScanFixture,
@@ -11,26 +14,33 @@ import {
 const sorted = (keys: string[]) => [...keys].sort();
 const keysOf = (value: object) => sorted(Object.keys(value));
 
-// ---- src/types.ts 的键清单 ----
-const DATA_HEALTH = ["now", "loading", "accounts", "local", "local_state", "remote_fresh_secs", "local_fresh_secs"];
-const ACCOUNT_HEALTH = ["account_id", "account_name", "provider", "caps", "quota", "monthly"];
-const PROVIDER_CAPS = ["quota", "monthly", "membership", "balance"];
-const SOURCE_HEALTH = ["state", "last_success_at", "age_secs", "error", "auth_expired"];
-const SCAN_HEALTH = ["state", "last_scan_at", "first_scan_at", "sources", "lines", "lines_total", "unrecognized", "unrecognized_total", "unassigned", "files_total"];
-const LOCAL_SOURCE = ["kind", "ordinal", "label", "state", "files", "files_failed", "partial_tails", "last_event_at", "lines", "unrecognized", "unassigned_events"];
-const LINE_COUNTS = ["usage", "non_usage", "unrecognized", "duplicates"];
-const KIND_COUNT = ["kind", "count"];
-const UNASSIGNED = ["today_tokens", "week_tokens", "retained_tokens", "events", "period_start_date", "period_end_date", "measured"];
+// TypeScript checks both missing and unknown keys, Vitest checks the wire format.
+function exhaustive<T extends string>() {
+  return <const V extends T[]>(values: V & (Exclude<T, V[number]> extends never ? unknown : never)) => values;
+}
+
+type RequiredKeys<T> = {
+  [K in keyof T]-?: undefined extends T[K] ? never : K
+}[keyof T];
+const DATA_HEALTH = exhaustive<RequiredKeys<DataHealth>>()(["now", "loading", "accounts", "local", "local_state", "remote_fresh_secs", "local_fresh_secs"]);
+const ACCOUNT_HEALTH = exhaustive<keyof AccountHealth>()(["account_id", "account_name", "provider", "caps", "quota", "monthly"]);
+const PROVIDER_CAPS = exhaustive<keyof ProviderCaps>()(["quota", "monthly", "membership", "balance"]);
+const SOURCE_HEALTH = exhaustive<keyof SourceHealth>()(["state", "last_success_at", "age_secs", "error", "auth_expired"]);
+const SCAN_HEALTH = exhaustive<keyof ScanHealth>()(["state", "last_scan_at", "first_scan_at", "sources", "lines", "lines_total", "unrecognized", "unrecognized_total", "unassigned", "files_total"]);
+const LOCAL_SOURCE = exhaustive<keyof LocalSourceHealth>()(["kind", "ordinal", "label", "state", "files", "files_failed", "partial_tails", "last_event_at", "lines", "unrecognized", "unassigned_events"]);
+const LINE_COUNTS = exhaustive<keyof LineCounts>()(["usage", "non_usage", "unrecognized", "duplicates"]);
+const KIND_COUNT = exhaustive<keyof KindCount>()(["kind", "count"]);
+const UNASSIGNED = exhaustive<RequiredKeys<UnassignedSummary>>()(["today_tokens", "week_tokens", "retained_tokens", "events", "period_start_date", "period_end_date", "measured"]);
 // monthly / monthly_error / deepseek_balance 只在有值时下发（契约里标了可选）
-const ACCOUNT_PANEL = ["account", "credential", "quota", "fetched_at", "error", "low_warning"];
-const LOCAL_USAGE = ["today_tokens", "yesterday_tokens", "daily", "by_model", "last_scan_at", "last_event_at", "recent_output_tok_per_sec", "today_cache_hit_rate", "measured"];
+const ACCOUNT_PANEL = exhaustive<RequiredKeys<AccountPanel>>()(["account", "credential", "quota", "fetched_at", "error", "low_warning"]);
+const LOCAL_USAGE = exhaustive<keyof Omit<LocalUsageStats, "ambiguous_pairing">>()(["today_tokens", "yesterday_tokens", "daily", "by_model", "last_scan_at", "last_event_at", "recent_output_tok_per_sec", "today_cache_hit_rate", "measured"]);
 
 // ---- 取值域（与 src/types.ts 的联合类型逐项对应）----
-const PROVIDERS = ["deepseek", "glm", "kimi", "unknown"];
-const HEALTH_STATES = ["fresh", "never", "not_configured", "stale", "unavailable"];
-const ERROR_CATEGORIES = ["credential", "network", "service", "timeout", "unauthorized"];
-const LOCAL_STATES = ["empty", "idle", "not_configured", "not_found", "ok", "read_error", "timeout", "unreachable"];
-const SCAN_STATES = ["empty", "never", "ok", "partial"];
+const PROVIDERS = exhaustive<HealthProvider>()(["deepseek", "glm", "kimi", "unknown"]);
+const HEALTH_STATES = exhaustive<HealthState>()(["fresh", "never", "not_configured", "stale", "unavailable"]);
+const ERROR_CATEGORIES = exhaustive<ErrorCategory>()(["credential", "network", "service", "timeout", "unauthorized"]);
+const LOCAL_STATES = exhaustive<LocalSourceState>()(["empty", "idle", "not_configured", "not_found", "ok", "read_error", "ambiguous_pairing", "timeout", "unreachable"]);
+const SCAN_STATES = exhaustive<ScanStatus>()(["empty", "never", "ok", "partial"]);
 
 function expectScanHealth(local: ScanHealth): void {
   expect(keysOf(local)).toEqual(sorted(SCAN_HEALTH));

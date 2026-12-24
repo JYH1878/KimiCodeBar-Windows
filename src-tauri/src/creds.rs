@@ -209,12 +209,17 @@ fn service() -> String {
 }
 
 /// 该账号某类凭证的 keyring 条目（槽位名 `<前缀>/<账号id>`）
+#[allow(clippy::disallowed_methods)]
 fn entry(slot_base: &str, account_id: &str) -> Result<Entry, CredError> {
+    if account_id.trim().is_empty() {
+        return Err(CredError::Storage("缺少账号 ID".into()));
+    }
     Entry::new(&service(), &format!("{slot_base}/{account_id}"))
         .map_err(|e| CredError::Keyring(e.to_string()))
 }
 
 /// 旧版单账号槽位的 keyring 条目（裸槽位名）
+#[allow(clippy::disallowed_methods)]
 fn legacy_entry(slot_base: &str) -> Result<Entry, CredError> {
     Entry::new(&service(), slot_base).map_err(|e| CredError::Keyring(e.to_string()))
 }
@@ -270,6 +275,16 @@ mod tests {
 
     fn cleanup_service() {
         std::env::remove_var(super::KEYRING_SERVICE_ENV);
+    }
+
+    #[test]
+    fn account_slot_requires_an_id_before_opening_the_keyring() {
+        for id in ["", "  "] {
+            assert!(matches!(
+                super::entry(super::SLOT_API_KEY, id),
+                Err(super::CredError::Storage(_))
+            ));
+        }
     }
 
     #[test]

@@ -45,6 +45,7 @@ pub fn purge_account_data(account_id: &str) {
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods)]
 mod tests {
     // 环境变量是进程级全局状态，相关测试都须持锁串行（lib.rs::TEST_ENV_LOCK）
     use crate::TEST_ENV_LOCK as ENV_LOCK;

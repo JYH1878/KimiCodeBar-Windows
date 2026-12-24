@@ -124,7 +124,7 @@ export interface PanelState {
 /** 登录方式：A=手动 API Key，B=OAuth 设备码授权 */
 export type LoginMethod = "api_key" | "oauth";
 
-/** 应用设置：get_settings / save_settings 的载荷（与 Rust AppSettings 一致）。
+/** get_settings 的返回值（与 Rust AppSettings 一致）。
  *  注意：账号列表与登录方式不在此（属 Account / 账号命令管理） */
 export interface AppSettings {
   quota_assistant?: QuotaPreferences;
@@ -178,6 +178,12 @@ export interface AppSettings {
   /** 悬浮球贴边状态：null = 自由悬浮、"left"/"right"/"top" = 贴边细条。后端专用字段，同 widget_x */
   widget_dock_edge?: string | null;
 }
+
+type ManagedSetting = "background_image" | "background_preset"
+  | "widget_x" | "widget_y" | "widget_monitor" | "widget_dock_edge";
+export type GeneralSettings = Omit<AppSettings, ManagedSetting> & {
+  [K in ManagedSetting]?: never;
+};
 
 export type WidgetMetric = "five_hour" | "weekly" | "monthly";
 export type WidgetEdge = "left" | "right" | "top";

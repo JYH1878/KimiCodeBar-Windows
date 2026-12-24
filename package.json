@@ -6,12 +6,13 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
-    "lint": "eslint .",
+    "lint": "eslint . && node --test scripts/repository.test.mjs",
     "test": "vitest run",
     "preview": "vite preview",
     "tauri": "tauri",
     "bump": "node scripts/bump-version.mjs",
-    "bump-bucket": "node scripts/update-scoop-bucket.mjs"
+    "bump-bucket": "node scripts/update-scoop-bucket.mjs",
+    "build:exe": "tauri build --no-bundle -- --offline"
   },
   "dependencies": {
     "@tauri-apps/api": "^2",
@@ -31,6 +32,7 @@
     "@vitejs/plugin-react": "^4.3.4",
     "eslint": "^9",
     "eslint-plugin-react-hooks": "^5",
+    "js-yaml": "^4.3.0",
     "jsdom": "^31.1.0",
     "typescript": "^5.6.3",
     "typescript-eslint": "^8",

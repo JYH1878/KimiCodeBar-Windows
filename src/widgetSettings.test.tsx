@@ -9,6 +9,7 @@ it("快捷菜单与设置窗同步，保存时保留其他修改和后端专属�
     deepseek_warn_threshold: 5, autostart: false, minimal_mode: false, language: "zh", theme: "system",
     widget_enabled: true, widget_mode: "ball", widget_auto_hide: true, widget_opacity: 1,
     widget_dock_edge: "right", widget_x: 123, widget_y: 456,
+    background_preset: "night", background_image: null,
   };
   const bus = fakeEvents();
   const { invoke } = tauriMocks();
@@ -49,7 +50,8 @@ it("快捷菜单与设置窗同步，保存时保留其他修改和后端专属�
     expect(payload).toMatchObject({
       widget_auto_dock: false, widget_always_on_top: false, widget_auto_hide: true, widget_opacity: 0.75,
     });
-    for (const key of ["widget_x", "widget_y", "widget_monitor", "widget_dock_edge"]) {
+    for (const key of ["widget_x", "widget_y", "widget_monitor", "widget_dock_edge",
+      "background_image", "background_preset"]) {
       expect(payload).not.toHaveProperty(key);
     }
     expect(row.scrollIntoView).toHaveBeenCalled();

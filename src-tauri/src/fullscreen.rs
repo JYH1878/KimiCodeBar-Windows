@@ -71,7 +71,7 @@ fn guard_decision(quns: Option<i32>, heuristic: bool) -> bool {
 
 /// 悬浮球专用隐藏判定（纯函数，传感器矩阵单测锚点）。与共享 guard_decision 的差异：
 /// 裸 QUNS=2（QUNS_BUSY）单独出现不算全屏——2026-10-03 本机实发「无任何真实
-/// 全屏窗口却整晚报 2」，球被藏到重启才恢复（HANDOFF §5）；真全屏时前台窗口
+/// 全屏窗口却整晚报 2」，球被藏到重启才恢复；真全屏时前台窗口
 /// 几乎总铺满所在显示器（同日探针实测：边界全屏窗口 QUNS=2 且几何命中），
 /// 几何启发式兜底即可覆盖，仅信 3/4（D3D 独占 / 演示模式）。
 /// auto_hide=false（用户显式要求球常驻）：任何传感器输入都不隐藏
@@ -435,6 +435,31 @@ mod tests {
     }
 
     // ---- 悬浮球专用隐藏判定（传感器矩阵）----
+
+    #[test]
+    fn tray_and_widget_have_distinct_busy_and_covering_policies() {
+        let states = [i32::MIN, -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, i32::MAX];
+        for q in states.into_iter().map(Some).chain([None]) {
+            for foreground in [false, true] {
+                let tray = guard_decision(q, foreground);
+                assert_eq!(tray, foreground || matches!(q, Some(2..=4)), "{q:?}");
+                for covering in [false, true] {
+                    let expected = match q {
+                        Some(2) => foreground || covering,
+                        Some(3 | 4) => true,
+                        _ => foreground,
+                    };
+                    for enabled in [false, true] {
+                        assert_eq!(
+                            widget_hide_decision_with_covering(q, foreground, covering, enabled),
+                            enabled && expected,
+                            "{q:?} foreground={foreground} covering={covering} enabled={enabled}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn widget_hide_matrix_switch_on() {

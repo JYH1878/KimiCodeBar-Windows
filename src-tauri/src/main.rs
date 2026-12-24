@@ -165,7 +165,7 @@ fn main() {
             polling::start(app.handle().clone());
 
             // 桌面悬浮球：按设置懒创建（widget_enabled=true 才建窗口）
-            widget::reconcile(app.handle());
+            widget::initialize(app);
 
             // 主面板失焦（点击到面板外）时自动隐藏
             if let Some(main_window) = app.get_webview_window("main") {

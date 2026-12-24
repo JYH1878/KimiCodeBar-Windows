@@ -9,6 +9,17 @@ export default tseslint.config(
   ...tseslint.configs.recommended,
   {
     files: ["src/**/*.{ts,tsx}"],
+    ignores: ["src/ipc.ts"],
+    rules: {
+      "no-restricted-imports": ["error", { paths: [{
+        name: "@tauri-apps/api/core",
+        importNames: ["invoke"],
+        message: "Use a typed command exported from src/ipc.ts.",
+      }] }],
+    },
+  },
+  {
+    files: ["src/**/*.{ts,tsx}"],
     plugins: { "react-hooks": reactHooks },
     languageOptions: {
       globals: {
@@ -25,6 +36,10 @@ export default tseslint.config(
     },
     rules: {
       ...reactHooks.configs.recommended.rules,
+      "no-restricted-syntax": ["error", {
+        selector: "MemberExpression[property.name='__TAURI__'], Literal[value='__TAURI__']",
+        message: "Import isTauri from ipc.ts. The global Tauri API is disabled.",
+      }],
       "@typescript-eslint/no-unused-vars": ["error", { argsIgnorePattern: "^_" }],
     },
   }

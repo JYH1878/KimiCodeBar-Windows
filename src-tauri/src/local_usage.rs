@@ -1658,4 +1658,5 @@ mod engine_tests;
 #[cfg(test)]
 mod regression_tests;
 #[cfg(test)]
+#[allow(clippy::disallowed_methods)]
 mod tests;

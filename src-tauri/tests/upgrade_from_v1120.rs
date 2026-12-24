@@ -405,6 +405,7 @@ fn oauth_credentials_load_from_v1120_ciphertext_and_legacy_plaintext() {
 }
 
 #[test]
+#[allow(clippy::disallowed_methods)]
 fn keyring_slots_written_the_v1120_way_still_resolve_the_active_token() {
     let iso = Isolated::new("keyring");
     let service = std::env::var("KIMICODEBAR_KEYRING_SERVICE").unwrap();

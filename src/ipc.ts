@@ -12,6 +12,7 @@ import type {
   Account,
   AccountProvider,
   AppSettings,
+  GeneralSettings,
   CredentialStatus,
   DailyUsage,
   DataHealth,
@@ -807,11 +808,10 @@ export async function getSettings(): Promise<AppSettings> {
   return invoke<AppSettings>("get_settings");
 }
 
-/** 保存应用设置（整体替换，含登录方式与通用项） */
-export async function saveSettings(settings: AppSettings): Promise<void> {
+export async function saveSettings(settings: GeneralSettings): Promise<void> {
   if (!isTauri) {
     await new Promise((resolve) => setTimeout(resolve, 300));
-    mockDb.settings = { ...settings };
+    mockDb.settings = { ...mockDb.settings, ...settings };
     return;
   }
   return invoke<void>("save_settings", { settings });

@@ -224,6 +224,7 @@ fn history_path(account_id: &str) -> std::path::PathBuf {
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
 
@@ -279,6 +280,36 @@ mod tests {
         assert!(!migrate_legacy_to_accounts().unwrap());
         assert!(!dir.join("settings.json").exists());
 
+        cleanup(&dir, &service);
+    }
+
+    #[test]
+    fn failed_settings_commit_preserves_legacy_files_and_allows_retry() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let (dir, service) = use_isolated_env();
+        let blocked = dir.join("settings.json.tmp");
+        std::fs::create_dir_all(&blocked).unwrap();
+        let original = [
+            (dir.join("settings.json"), r#"{"refresh_interval_min":10}"#),
+            (storage::legacy_cache_file_path(), "{}"),
+            (history::legacy_history_file_path(), "[]"),
+        ];
+        for (path, text) in &original {
+            std::fs::write(path, text).unwrap();
+        }
+        assert!(migrate_legacy_to_accounts().is_err());
+        for (path, text) in &original {
+            assert_eq!(std::fs::read_to_string(path).unwrap(), *text);
+        }
+        std::fs::remove_dir(blocked).unwrap();
+        assert!(migrate_legacy_to_accounts().unwrap());
+        assert!(!migrate_legacy_to_accounts().unwrap());
+        let settings = storage::load_settings().unwrap();
+        assert_eq!(settings.accounts.len(), 1);
+        assert_eq!(settings.refresh_interval_min, 10);
+        let id = &settings.accounts[0].id;
+        assert_eq!(std::fs::read_to_string(cache_path(id)).unwrap(), "{}");
+        assert_eq!(std::fs::read_to_string(history_path(id)).unwrap(), "[]");
         cleanup(&dir, &service);
     }
 

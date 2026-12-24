@@ -240,6 +240,14 @@ fn scripted(quota: &[(&'static str, QuotaScript)], live: Arc<AtomicUsize>) -> (S
 // 调度核心
 // ---------------------------------------------------------------------------
 
+#[test]
+fn production_limits_bound_parallelism_and_each_source() {
+    assert!((1..=4).contains(&MAX_PARALLEL_ACCOUNTS));
+    assert_eq!(LIVE_BUDGETS.quota, Duration::from_secs(45));
+    assert_eq!(LIVE_BUDGETS.monthly, Duration::from_secs(20));
+    assert_eq!(LIVE_BUDGETS.membership, Duration::from_secs(10));
+}
+
 /// 并发上限、顺序保持、单任务 panic 不影响其他项
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bounded_scheduler_limits_concurrency_and_keeps_order() {

@@ -1,0 +1,3 @@
+disallowed-methods = [
+  { path = "keyring::Entry::new", reason = "Use the account-scoped operations in creds" },
+]

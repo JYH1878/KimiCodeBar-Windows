@@ -6,7 +6,7 @@ import { useTranslation } from "react-i18next";
 import "./styles.css";
 import i18n, { resolveLang } from "./i18n";
 import { applyTheme, useTheme } from "./theme";
-import type { Account, AppSettings, ThemeMode, UpdateInfo } from "./types";
+import type { Account, AppSettings, GeneralSettings, ThemeMode, UpdateInfo } from "./types";
 import {
   BACKGROUND_PRESETS,
   checkUpdate,
@@ -313,7 +313,7 @@ function SettingsApp() {
       .split("\n")
       .map((s) => s.trim())
       .filter((s) => s !== "");
-    const next: AppSettings = {
+    const next: GeneralSettings = {
       refresh_interval_min: refreshMin,
       adaptive_refresh: form.adaptiveRefresh,
       low_warn_enabled: form.lowWarn,
@@ -328,9 +328,6 @@ function SettingsApp() {
       language: form.language,
       // 主题随通用设置一起持久化；保存成功后后端广播 settings-changed，两个窗口即时切换
       theme: form.theme as ThemeMode,
-      // 背景（预设/图片）由专属命令直写（BackgroundRow 成功后已 reloadSettings），此处原样透传
-      background_image: settings.background_image ?? null,
-      background_preset: settings.background_preset ?? null,
       extra_scan_dirs: extraDirs,
       // 悬浮球（issue #58）：位置/贴边三字段不透传（后端 merge 保留磁盘值，只由拖拽命令落盘）
       widget_enabled: form.widgetEnabled,
@@ -346,7 +343,7 @@ function SettingsApp() {
     setGeneralError(null);
     try {
       await saveSettings(next);
-      setSettings(next);
+      setSettings(current => current && { ...current, ...next });
       // 回显钳制后的实际值（额外目录回显归一后的列表）
       setForm((f) => ({
         ...f,

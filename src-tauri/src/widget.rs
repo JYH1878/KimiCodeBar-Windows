@@ -684,11 +684,15 @@ pub(crate) fn resume_after_settings(app: &AppHandle) {
     spawn_reconcile(app);
 }
 
+pub(crate) fn initialize(app: &mut tauri::App) {
+    reconcile(app.handle());
+}
+
 /// 按设置收敛悬浮球窗口的存在性（启动 / save_settings / Destroyed 确认后调用）：
 /// 开 → 懒创建；关 → 销毁；销毁中重开 → 等确认自动补建。
 /// 串行锁防三处触发源并发补建撞 label（见 WIDGET_RECONCILE_LOCK）。
 /// ⚠️ 别在 Tauri 同步命令上下文直接调用（主线程嵌套建窗死锁），用 spawn_reconcile
-pub fn reconcile(app: &AppHandle) {
+fn reconcile(app: &AppHandle) {
     let _serial = WIDGET_RECONCILE_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1285,6 +1289,22 @@ fn spawn_fullscreen_guard(app: AppHandle, initially_hidden: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dynamic_widget_has_drag_permission() {
+        let cap: serde_json::Value =
+            serde_json::from_str(include_str!("../capabilities/default.json")).unwrap();
+        assert!(cap["windows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|label| label == WIDGET_LABEL));
+        assert!(cap["permissions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|permission| permission == "core:window:allow-start-dragging"));
+    }
 
     /// 快照构造 helper：五小时/七天剩余百分比（配额类账号）
     fn snap(id: &str, name: &str, five: Option<f64>, weekly: Option<f64>) -> WidgetAccountSnapshot {
