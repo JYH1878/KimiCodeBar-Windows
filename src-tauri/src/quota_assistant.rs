@@ -367,8 +367,11 @@ impl Window {
         let first = self.recent.front()?;
         let span = last.at - first.at;
         let remaining_pct = last.remaining / last.limit * 100.0;
-        let rate_pph = (self.recent.len() >= 3 && span >= MIN_SPAN)
-            .then(|| (last.used - first.used) / last.limit * 360000.0 / span as f64);
+        let rate_pph = if self.recent.len() >= 3 && span >= MIN_SPAN {
+            Some((last.used - first.used) / last.limit * 360000.0 / span as f64)
+        } else {
+            None
+        };
         let stationary = rate_pph.is_some()
             && self
                 .recent
