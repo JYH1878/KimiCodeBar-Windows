@@ -2,7 +2,7 @@
 
 This document describes how KimiCodeBar for Windows signs and distributes its release artifacts.
 
-**Status: Application pending** — this project has applied to the [SignPath Foundation](https://signpath.org/) free code signing program for open-source projects. Until approved, releases remain unsigned (`Get-AuthenticodeSignature` reports `NotSigned`; last verified on 2026-12-11 for the NSIS installer and both copies of `kimicodebar.exe`).
+**Current signing status** — The [v1.14.0 release build](https://github.com/JYH1878/KimiCodeBar-Windows/actions/runs/51625285211) reported `NotSigned` for the Windows installer and the standalone executable. The project plans to use the [SignPath Foundation](https://signpath.org/) open-source program once approved.
 
 ## What will be signed
 
@@ -38,8 +38,8 @@ GitHub displays the SHA-256 digest next to each release asset. See [README.md](R
 When renewing or following up the SignPath Foundation application, prepare:
 
 - **Project repository**: <https://github.com/JYH1878/KimiCodeBar-Windows> (public, MIT license in `LICENSE`).
-- **Project description & documentation**: `README.md` / `README_EN.md`, `docs/index.html`, `更新迭代计划书.md`.
-- **Policy URLs**: this file (`CODE_SIGNING_POLICY.md`) and `PRIVACY.md` (no data leaves the machine unless requested by the user).
+- **Project documentation** includes [README.md](README.md), [README_EN.md](README_EN.md) and the [project website](https://jyh1878.github.io/KimiCodeBar-Windows/).
+- **Policies** include this document and [PRIVACY.md](PRIVACY.md).
 - **Build pipeline**: `.github/workflows/release.yml` (tag-triggered `v*`, actions pinned to 40-character commit SHAs, draft-only release uploads) and `.github/workflows/ci.yml`.
 - **Artifact inventory**: `KimiCodeBar_<version>_x64-setup.exe` and `KimiCodeBar_<version>_x64-portable.zip` (`kimicodebar.exe`).
 - **Distribution channels**: GitHub Releases, Scoop bucket (`JYH1878/scoop-bucket`), winget (`JYH1878.KimiCodeBar`).
@@ -56,8 +56,8 @@ When renewing or following up the SignPath Foundation application, prepare:
 
 - GitHub Releases: <https://github.com/JYH1878/KimiCodeBar-Windows/releases>
 - Scoop: <https://github.com/JYH1878/scoop-bucket> (portable build)
-- winget: `JYH1878.KimiCodeBar` (installer build, major releases only)
+- WinGet distributes the installer as `JYH1878.KimiCodeBar`. New versions appear after catalog review and publication.
 
 ## Privacy
 
-This program does not transfer any information to other networked systems unless specifically requested by the user. See [PRIVACY.md](PRIVACY.md).
+The app contacts configured providers for authentication and usage information and checks GitHub for updates. See [PRIVACY.md](PRIVACY.md) for network destinations and local storage.

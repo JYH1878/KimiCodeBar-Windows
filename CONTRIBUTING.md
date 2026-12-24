@@ -43,4 +43,7 @@ cargo test --locked # 单元/集成测试
 
 ## 发版流程（仅维护者）
 
-`npm run bump -- X.Y.Z` 一键同步四处版本号（含 Cargo.lock）→ `npm install` 同步 package-lock.json → 核对五处版本号 → 提交推送 → `git tag vX.Y.Z && git push origin vX.Y.Z` → CI 自动构建并在 Releases 生成草稿 → 人工检查发布 → Publish 后运行 `npm run bump-bucket -- X.Y.Z` 更新 [scoop-bucket](https://github.com/JYH1878/scoop-bucket) 清单（winget 已上架：还需同步更新 `packaging/winget/` 清单并给 winget-pkgs 提更新 PR）。
+1. 先运行 `git fetch origin` 核对远端 main。用 `npm run bump -- X.Y.Z` 同步四处版本号，再用 `npm install` 更新 package-lock.json。核对五处版本一致后，单独提交版本文件，检查提交清单再推送。
+2. 在目标提交打标签并推送。发布前核对同一提交的 CI 和 Release 都通过，核验草稿标签、获批正文、安装包和便携包的 SHA-256。CI 使用最新 Rust stable。
+3. 发布后核查 `releases/latest` 和两个公开下载。运行 `npm run bump-bucket -- X.Y.Z` 更新 [Scoop 清单](https://github.com/JYH1878/scoop-bucket)，核对便携包哈希后提交推送。
+4. 同步 `packaging/winget/` 中的四份清单，检查安装包地址、摘要及发布说明链接。运行 `winget validate --manifest packaging/winget`，提交清单并向 [winget-pkgs](https://github.com/microsoft/winget-pkgs) 提交仅新增版本目录的 PR。合并后核对上游清单和 WinGet 客户端可见性。

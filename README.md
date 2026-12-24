@@ -78,14 +78,14 @@ Kimi Code 用量监控的 Windows 系统托盘工具。常驻托盘不打扰，�
 
 系统要求：Windows 10 1809+ / Windows 11；依赖 WebView2 运行时（Windows 11 已预装，缺失时安装包会引导安装）。
 
-> 首次运行可能被 Windows SmartScreen 拦截（应用未购买代码签名证书，属开源软件常见情况）：点击"更多信息"→"仍要运行"即可。
+> 当前 Windows 发布包尚未签名，首次运行时 Windows SmartScreen 可能提示风险。请从官方发布页下载，并在运行前核对文件摘要。
 
 ### 下载校验
 
 在 GitHub 发布页找到下载的文件，点击文件名右侧的复制按钮获取完整的 SHA-256。在下载目录打开 PowerShell，运行以下命令（便携版请换成对应的 ZIP 文件名）。
 
 ```powershell
-Get-FileHash .\KimiCodeBar_1.13.0_x64-setup.exe -Algorithm SHA256
+Get-FileHash -LiteralPath .\KimiCodeBar_1.14.0_x64-setup.exe -Algorithm SHA256
 ```
 
 将结果与 GitHub 显示的 64 位哈希值比对，忽略大小写和 `sha256:` 前缀。正式代码签名待 SignPath 获批后接入，详见 [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md)。
@@ -133,7 +133,7 @@ Kimi Code 的按量付费钱包：订阅额度用完后，可用预存余额继�
 
 ## 从源码构建
 
-前置：[Rust](https://rustup.rs/)（稳定版）、[Node.js](https://nodejs.org/)（18+；**运行前端单测需 Node 24.15+**，锁定的 `jsdom` 31 在 Node 24 系列要求 ≥24.15，CI 使用 Node 24）
+开发和测试建议使用 [Rust stable](https://rustup.rs/) 和 [Node.js 24.15+](https://nodejs.org/)。CI 使用 Node 24，前端测试依赖的 `jsdom` 31 在此系列要求至少 24.15。
 
 ```bash
 git clone https://github.com/JYH1878/KimiCodeBar-Windows.git
@@ -184,6 +184,3 @@ cd src-tauri && cargo test
 ## License
 
 [MIT](LICENSE) © 2026 xifandev, JYH1878
-
-本项目的 Windows 发布包已申请 SignPath Foundation 的免费代码签名（申请中，批准前发布包保持未签名）：
-Free code signing provided by SignPath.io, certificate by SignPath Foundation

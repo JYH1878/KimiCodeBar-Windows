@@ -76,14 +76,14 @@ On first launch the icon sits in the system tray (possibly inside the "hidden ic
 
 Requirements: Windows 10 1809+ / Windows 11; WebView2 Runtime (preinstalled on Windows 11; the installer will prompt if missing).
 
-> Windows SmartScreen may warn on first run (the app is not yet code-signed — a common situation for open-source software): click "More info" → "Run anyway".
+> The current Windows release is unsigned. Windows SmartScreen may display a warning on first run. Download from the project release page and verify the file digest before running it.
 
 ### Download verification
 
 Copy the full SHA-256 digest beside the matching asset on the GitHub release page. Run this command in your download folder, substituting the ZIP filename for the portable edition.
 
 ```powershell
-Get-FileHash .\KimiCodeBar_1.13.0_x64-setup.exe -Algorithm SHA256
+Get-FileHash -LiteralPath .\KimiCodeBar_1.14.0_x64-setup.exe -Algorithm SHA256
 ```
 
 Compare the 64 hexadecimal digits, ignoring case and the `sha256:` prefix. Authenticode code signing is pending SignPath approval — see [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md).
@@ -140,7 +140,7 @@ Local usage records stay on your computer. See the [privacy policy](PRIVACY.md) 
 
 ## Build from source
 
-Prerequisites: [Rust](https://rustup.rs/) (stable), [Node.js](https://nodejs.org/) (18+; **frontend tests require Node 24.15+** — the locked `jsdom` 31 requires ≥24.15 on the Node 24 line; CI uses Node 24)
+Use [Rust stable](https://rustup.rs/) and [Node.js 24.15 or later](https://nodejs.org/) for development and tests. CI uses Node 24. The frontend test suite uses `jsdom` 31, which requires at least 24.15 on that release line.
 
 ```bash
 git clone https://github.com/JYH1878/KimiCodeBar-Windows.git
@@ -192,6 +192,3 @@ This project's behavior and API details (device flow, edge cases in usage parsin
 ## License
 
 [MIT](LICENSE) © 2026 xifandev, JYH1878
-
-This project has applied for free code signing from the SignPath Foundation (pending — releases stay unsigned until approved):
-Free code signing provided by SignPath.io, certificate by SignPath Foundation

@@ -1436,7 +1436,7 @@
               <div class="code-block"><span class="c1">$</span> winget install JYH1878.KimiCodeBar</div>
             </div>
           </div>
-          <p class="install-note" data-i18n="installNote">首次运行可能被 Windows SmartScreen 拦截（应用未购买代码签名证书，属开源软件常见情况）：点击「更多信息」→「仍要运行」即可。</p>
+          <p class="install-note" data-i18n="installNote">首次运行时 Windows SmartScreen 可能显示提醒。请检查下载来源和文件摘要，校验失败时停止安装。</p>
         </div>
       </section>
 
@@ -1571,7 +1571,7 @@
               <span data-i18n="downloadCtaPrimary">前往 GitHub Releases 下载</span>
             </a>
           </div>
-          <p class="hero-note" data-i18n="signPathNote">代码签名（申请中）：Free code signing provided by SignPath.io, certificate by SignPath Foundation</p>
+          <p class="hero-note" data-i18n="signPathNote">当前 Windows 发布包尚未签名。运行前请核对 GitHub 发布页对应附件的 SHA-256。</p>
         </div>
       </section>
     </main>
@@ -1688,7 +1688,7 @@
             inst3D: '一行命令安装（便携版），以后 scoop update kimicodebar 一键升级：',
             inst4T: 'winget',
             inst4D: 'Windows 官方包管理器，一行命令安装（安装包版），以后 winget upgrade 一键升级：',
-            installNote: '首次运行可能被 Windows SmartScreen 拦截（应用未购买代码签名证书，属开源软件常见情况）：点击「更多信息」→「仍要运行」即可。',
+            installNote: '首次运行时 Windows SmartScreen 可能显示提醒。请检查下载来源和文件摘要，校验失败时停止安装。',
             faqTag: 'FAQ',
             faqTitle: '常见问题',
             faqDesc: '更多细节与使用指南见仓库 README。',
@@ -1706,7 +1706,7 @@
             privacyCard1D: '用量数据与登录凭据只保存在本地：API Key 存入 Windows 凭据管理器，其余配置仅存本机，不上传、不同步到任何第三方。',
             privacyCard2T: '官方直连',
             privacyCard2D: '网络请求只发往官方接口：api.kimi.com（用量）、auth.kimi.com（授权）、api.deepseek.com（DeepSeek 余额，仅配置了 DeepSeek 账号时）、open.bigmodel.cn（GLM 额度，仅配置了 GLM 账号时）、api.github.com（更新检查）；没有中间商，没有统计埋点。',
-            signPathNote: '代码签名（申请中）：Free code signing provided by SignPath.io, certificate by SignPath Foundation',
+            signPathNote: '当前 Windows 发布包尚未签名。运行前请核对 GitHub 发布页对应附件的 SHA-256。',
             privacyCard3T: '开源可审计',
             privacyCard3D: 'MIT 协议全量开源，每一行代码都在 GitHub 上，欢迎审阅与共建。',
             platformTag: 'Platforms',
@@ -1807,7 +1807,7 @@
             inst3D: 'Install with one command (portable build); upgrade later with scoop update kimicodebar:',
             inst4T: 'winget',
             inst4D: 'The official Windows package manager — one command to install (installer build), then winget upgrade to update:',
-            installNote: 'Windows SmartScreen may warn on first run (the app is not code-signed — common for open-source software): click "More info" → "Run anyway".',
+            installNote: 'Windows SmartScreen may display a warning on first run. Check the source and file digest. Stop the installation if verification fails.',
             faqTag: 'FAQ',
             faqTitle: 'FAQ',
             faqDesc: 'More details and a usage guide are in the repository README.',
@@ -1825,7 +1825,7 @@
             privacyCard1D: 'Usage data and credentials are stored locally only: the API key in Windows Credential Manager, everything else on your machine. No upload, no third-party sync.',
             privacyCard2T: 'Official Direct',
             privacyCard2D: 'All network requests go only to official endpoints: api.kimi.com (usage), auth.kimi.com (authorization), api.deepseek.com (DeepSeek balance, only when a DeepSeek account is configured), open.bigmodel.cn (GLM quota, only when a GLM account is configured) and api.github.com (update checks). No middlemen, no tracking.',
-            signPathNote: 'Code signing (application pending): Free code signing provided by SignPath.io, certificate by SignPath Foundation',
+            signPathNote: 'The current Windows release is unsigned. Verify the SHA-256 digest against the matching GitHub release asset before running it.',
             privacyCard3T: 'Open Source',
             privacyCard3D: 'Fully open source under MIT. Every line is on GitHub for review and contribution.',
             platformTag: 'Platforms',
