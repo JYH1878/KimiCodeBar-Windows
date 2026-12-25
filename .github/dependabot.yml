@@ -4,17 +4,46 @@ updates:
     directory: /src-tauri
     schedule:
       interval: weekly
-    open-pull-requests-limit: 5
+    open-pull-requests-limit: 3
+    groups:
+      # 更具体的规则在前，避免被后面的通配符分走。
+      tauri-rust:
+        patterns: ["tauri", "tauri-build", "tauri-plugin-*", "tauri-winrt-notification"]
+        update-types: ["minor", "patch"]
+      rust-other:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
+
   - package-ecosystem: npm
     directory: /
     schedule:
       interval: weekly
-    open-pull-requests-limit: 5
+    open-pull-requests-limit: 4
+    groups:
+      tauri-js:
+        patterns: ["@tauri-apps/*"]
+        update-types: ["minor", "patch"]
+      frontend-runtime:
+        dependency-type: production
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
+      frontend-dev:
+        dependency-type: development
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
     ignore:
-      # eslint 大版本升级需人工迁移配置（如 v9→v10），交由手动处理
+      # ESLint 和 Vite 跨大版本时单独迁移配置和插件。
       - dependency-name: eslint
         update-types: ["version-update:semver-major"]
+      - dependency-name: vite
+        update-types: ["version-update:semver-major"]
+
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: weekly
+    open-pull-requests-limit: 2
+    groups:
+      actions:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
