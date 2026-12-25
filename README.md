@@ -139,19 +139,15 @@ Kimi Code 的按量付费钱包：订阅额度用完后，可用预存余额继�
 git clone https://github.com/JYH1878/KimiCodeBar-Windows.git
 cd KimiCodeBar-Windows
 npm install
-
-npm run tauri dev     # 开发模式（热更新）
-npx tauri build       # 产出 NSIS 安装包与便携 exe（src-tauri/target/release/）
 ```
 
-运行测试：
+安装依赖后，按需要选择一条命令。
 
-```bash
-npm run lint          # ESLint
-npm test              # Vitest：React 组件 + 真实 IPC 封装 + Rust 序列化契约样本
-npm run build         # tsc 类型检查 + vite build
-cd src-tauri && cargo test
-```
+| 用途 | 命令 | 结果 |
+|---|---|---|
+| 本地开发 | `npm run tauri dev` | 启动支持热更新的托盘应用 |
+| 构建应用和安装包 | `npx tauri build` | 在 `src-tauri/target/release/` 生成主程序，在其 `bundle/nsis/` 子目录生成安装包 |
+| 仅构建主程序 | `npm run build:exe` | 生成 `src-tauri/target/release/kimicodebar.exe`。Cargo 使用离线模式，需提前缓存 Rust 依赖 |
 
 ## 技术栈
 
@@ -165,10 +161,11 @@ cd src-tauri && cargo test
 
 ## 工程与质量
 
-- **CI 门禁**：每次 push / PR 自动执行 ESLint、`npm test`（Vitest）、`npm run build`、`cargo fmt --check`、`cargo clippy -D warnings`、`cargo test`（[工作流](.github/workflows/ci.yml)）
-- **测试策略**：560+ Rust 单元/集成测试 + 42 项前端组件 / IPC / 契约测试，重点覆盖用量响应的防御性解析（字段缺失、proto3 省略、字段别名、金额单位换算）、刷新故障隔离、本地日志去重与升级保留、OAuth 流程纯逻辑、配置读写回环；真实 API 响应与 Rust serde 序列化脱敏后作为 fixture 常驻回归
+- **自动检查**　推送到 `main` 或提交 PR 时，[CI](.github/workflows/ci.yml) 会运行 `npm run lint`（ESLint 和仓库配置检查）、前端构建与测试、Rust 格式检查、Clippy 和 Rust 测试。详见[本地检查命令](CONTRIBUTING.md)和[运行结果](https://github.com/JYH1878/KimiCodeBar-Windows/actions/workflows/ci.yml)。
+- **仓库配置**　[配置测试](scripts/repository.test.mjs)检查版本号和锁文件是否一致、发布包是否上传为草稿、GitHub Actions 是否固定到具体提交，以及 Windows 图标和官网外部资源的完整性标记是否符合要求。
+- **回归测试**　Rust 单元与集成测试覆盖接口解析、刷新故障隔离、本地日志去重、升级迁移和全屏判定。Vitest 使用 Rust 序列化样本验证前端组件、IPC 封装和类型契约。
 - **Dependabot**：每周自动检查 npm / cargo / GitHub Actions 依赖升级并开 PR
-- **自动发版**：打 `v*` tag → CI 构建并校验 NSIS 安装包和便携 ZIP → 生成 Release 草稿，人工确认后发布（[工作流](.github/workflows/release.yml)）
+- **发版**　推送 `v*` 标签后，[发布工作流](.github/workflows/release.yml)先核对标签与项目版本，再构建并校验 NSIS 安装包和便携 ZIP。两份文件都上传到发布草稿，供维护者确认后发布。
 
 ## 参与贡献
 

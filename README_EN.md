@@ -146,19 +146,15 @@ Use [Rust stable](https://rustup.rs/) and [Node.js 24.15 or later](https://nodej
 git clone https://github.com/JYH1878/KimiCodeBar-Windows.git
 cd KimiCodeBar-Windows
 npm install
-
-npm run tauri dev     # dev mode (hot reload)
-npx tauri build       # NSIS installer + portable exe (src-tauri/target/release/)
 ```
 
-Run tests:
+After installing dependencies, choose the command for your task.
 
-```bash
-npm run lint          # ESLint
-npm test              # Vitest: React components + real IPC wrappers + Rust serialization contract fixtures
-npm run build         # tsc type check + vite build
-cd src-tauri && cargo test
-```
+| Task | Command | Result |
+|---|---|---|
+| Develop locally | `npm run tauri dev` | Starts the tray app with hot reload |
+| Build the app and installer | `npx tauri build` | Writes the executable to `src-tauri/target/release/` and the installer to its `bundle/nsis/` subdirectory |
+| Build only the executable | `npm run build:exe` | Produces `src-tauri/target/release/kimicodebar.exe`. Cargo runs offline and requires cached Rust dependencies |
 
 ## Tech stack
 
@@ -172,10 +168,11 @@ cd src-tauri && cargo test
 
 ## Engineering & quality
 
-- **CI gates**: every push / PR runs ESLint, `npm test` (Vitest), `npm run build`, `cargo fmt --check`, `cargo clippy -D warnings` and `cargo test` ([workflow](.github/workflows/ci.yml))
-- **Test strategy**: 560+ Rust unit/integration tests + 42 frontend component / IPC / contract tests covering defensive API parsing (missing fields, proto3 omissions, field aliases, currency unit conversion), refresh fault isolation, local log dedup and upgrade preservation, OAuth flow logic and storage round-trips; sanitized real API responses and Rust serde serialization are kept as regression fixtures
+- **Automated checks** run on pushes to `main` and pull requests. [CI](.github/workflows/ci.yml) runs `npm run lint` (ESLint and repository checks), builds and tests the frontend, and runs Rust formatting checks, Clippy and Rust tests. See the [local commands](CONTRIBUTING.md) and [CI results](https://github.com/JYH1878/KimiCodeBar-Windows/actions/workflows/ci.yml).
+- **[Repository checks](scripts/repository.test.mjs)** cover version and lockfile consistency, draft release settings, pinned GitHub Actions, the Windows icon and integrity attributes for external website resources.
+- **Regression tests** cover API parsing, refresh fault isolation, local log deduplication, upgrades and fullscreen detection in Rust. Vitest uses Rust serialization fixtures to check React components, IPC wrappers and type contracts.
 - **Dependabot**: weekly PRs for npm / cargo / GitHub Actions updates
-- **Automated releases**: pushing a `v*` tag builds and verifies the NSIS installer and portable ZIP in CI and drafts a GitHub Release ([workflow](.github/workflows/release.yml))
+- **Releases** start when a maintainer pushes a `v*` tag. The [release workflow](.github/workflows/release.yml) checks the tag against the project version, builds and verifies the NSIS installer and portable ZIP, and uploads both to a draft for manual review and publication.
 
 ## Contributing
 
