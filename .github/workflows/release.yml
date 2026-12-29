@@ -36,7 +36,7 @@ jobs:
       # tauri.conf.json 的 beforeBuildCommand 会自动执行 npm run build
       # 显式传 tagName/releaseName：不依赖 action 从 git ref 推断（曾出现跳过上传的问题）
       - name: 构建并发布
-        uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # v1
+        uses: tauri-apps/tauri-action@2bdb93444bec41549fade7826d20ae1631b599eb # v1
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
@@ -76,7 +76,7 @@ jobs:
       # 显式 draft: true——softprops 默认 draft:false 会把 tauri-action 建的草稿直接发布，
       # 「核对草稿再 Publish」闸门会名存实亡（v1.2.1 踩过，2026-08-19）
       - name: 上传便携版到 Release
-        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3
+        uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3
         with:
           files: |
             src-tauri/target/release/KimiCodeBar_*_x64-portable.zip
