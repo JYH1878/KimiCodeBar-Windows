@@ -10,7 +10,19 @@ use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::{state::ScanState, UsageEvent};
+use super::{
+    dimensions::{self, Project},
+    state::ScanState,
+    UsageEvent,
+};
+
+#[cfg(test)]
+#[path = "history_classification_tests.rs"]
+mod history_classification_tests;
+#[cfg(test)]
+mod journal_tests;
+#[cfg(test)]
+mod recovery_tests;
 
 pub(super) fn fingerprint(value: &(impl Serialize + ?Sized)) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -44,9 +56,28 @@ pub(super) struct Identity {
     pub output: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cache: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub details: Option<Box<Details>>,
+}
+
+/// Separate from the original session-history "input" (which already
+/// includes caches for Kimi/Claude). None means this is a legacy observation.
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub(super) struct Details {
+    pub project: Option<Project>,
+    pub agent: Option<String>,
+    pub raw_input: Option<u64>,
+    pub cache_write: Option<u64>,
+    pub reasoning: Option<u64>,
+    pub complete: bool,
 }
 
 impl Identity {
+    pub fn details_mut(&mut self) -> &mut Details {
+        self.details.get_or_insert_with(Default::default)
+    }
+
     pub fn new(source: &str, key: &str, session: Option<&str>) -> Self {
         Self {
             source: source.to_owned(),
@@ -65,24 +96,39 @@ impl Identity {
     }
 }
 
+/// Only pending Kimi rows carry this context. Explicit fields on a
+/// record still override the project and agent inferred from its file.
+#[derive(Debug, PartialEq)]
+pub(super) struct WireLabels {
+    pub session: String,
+    pub parent: Option<String>,
+    pub project: Project,
+    pub agent: &'static str,
+}
+
 #[derive(Debug)]
 pub(super) enum Change {
+    Wire(String, UsageEvent, std::sync::Arc<WireLabels>),
     Put(String, UsageEvent),
     Remove(UsageEvent),
     Evidence(&'static str, String, String),
     PairSpans(String, Vec<String>),
+    ZcodeDetails(String, Box<Details>),
 }
 
 pub(super) fn path_for(state_path: &Path) -> PathBuf {
     state_path.with_extension("history.sqlite")
 }
 
-fn open(state_path: &Path) -> rusqlite::Result<Connection> {
+pub(super) fn open(state_path: &Path) -> rusqlite::Result<Connection> {
     if let Some(parent) = state_path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)
             .map_err(|_| rusqlite::Error::InvalidPath(parent.to_owned()))?;
     }
-    let db = Connection::open(path_for(state_path))?;
+    prepare_writer(Connection::open(path_for(state_path))?)
+}
+
+fn prepare_writer(mut db: Connection) -> rusqlite::Result<Connection> {
     db.pragma_update(None, "secure_delete", true)?;
     let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
     if version == 0 {
@@ -185,7 +231,67 @@ fn open(state_path: &Path) -> rusqlite::Result<Connection> {
     } else if version != 7 {
         return Err(rusqlite::Error::InvalidQuery);
     }
+    upgrade_statistics(&mut db)?;
     Ok(db)
+}
+
+pub(super) fn has_statistics(db: &Connection) -> rusqlite::Result<bool> {
+    let installed: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='statistics_meta')",
+        [],
+        |row| row.get(0),
+    )?;
+    if installed
+        && db.query_row(
+            "SELECT version FROM statistics_meta WHERE id=1",
+            [],
+            |row| row.get::<_, i64>(0),
+        )? != 1
+    {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    Ok(installed)
+}
+
+// v7 is shared with the ZCode writer and the original session query.
+// Give the optional extension its own migrator. All new columns are nullable
+// so an old ledger never acquires synthetic project, agent or token values.
+fn upgrade_statistics(db: &mut Connection) -> rusqlite::Result<()> {
+    if has_statistics(db)? {
+        return Ok(());
+    }
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    if !has_statistics(&tx)? {
+        tx.execute_batch(
+            "ALTER TABLE usage ADD COLUMN project TEXT;
+             ALTER TABLE usage ADD COLUMN project_name TEXT;
+             ALTER TABLE usage ADD COLUMN agent TEXT;
+             ALTER TABLE usage ADD COLUMN raw_input INTEGER;
+             ALTER TABLE usage ADD COLUMN cache_write INTEGER;
+             ALTER TABLE usage ADD COLUMN reasoning INTEGER;
+             ALTER TABLE usage ADD COLUMN complete INTEGER;
+             CREATE INDEX usage_time ON usage(time DESC,source,id,account) WHERE account<>'';
+             CREATE INDEX usage_project_time ON usage(project,time DESC,source,id) WHERE account<>'';
+             CREATE INDEX usage_model_time ON usage(model,time) WHERE account<>'';
+             CREATE INDEX usage_agent_time ON usage(agent,time) WHERE account<>'';
+             CREATE INDEX usage_source_time ON usage(source,time) WHERE account<>'';
+             CREATE TABLE statistics_meta (
+                id INTEGER PRIMARY KEY CHECK (id=1), version INTEGER NOT NULL,
+                retention INTEGER CHECK(retention IN (30,90,180,365)),
+                identity TEXT NOT NULL
+             );
+             INSERT INTO statistics_meta VALUES (1,1,NULL,lower(hex(randomblob(16))));
+             CREATE TABLE statistics_gaps (
+                 start_ms INTEGER NOT NULL, until_ms INTEGER NOT NULL, owner TEXT NOT NULL, source TEXT NOT NULL,
+                 PRIMARY KEY(start_ms,until_ms,owner,source)
+             ) WITHOUT ROWID;
+             CREATE TABLE statistics_coverage (
+                day TEXT PRIMARY KEY, first_ms INTEGER NOT NULL, last_ms INTEGER NOT NULL,
+                reliable INTEGER NOT NULL, sources INTEGER NOT NULL, midnight INTEGER NOT NULL, topology TEXT NOT NULL
+             ) WITHOUT ROWID;",
+        )?;
+    }
+    tx.commit()
 }
 
 pub(super) fn reader(state_path: &Path) -> rusqlite::Result<Option<Connection>> {
@@ -209,6 +315,7 @@ pub(super) fn safe_model(model: &str) -> &str {
         return model;
     }
     if model.len() <= 100
+        && !super::dimensions::sensitive(model)
         && model.split_once('/').map_or_else(
             || valid_name(model),
             |(namespace, name)| {
@@ -221,8 +328,23 @@ pub(super) fn safe_model(model: &str) -> &str {
         "unknown"
     }
 }
+
+// Only a Kimi event proves the secondary role. Today's CLI configuration
+// cannot tell us which model served a historical request.
+pub(super) fn ledger_model<'a>(source: &str, model: Option<&'a str>) -> &'a str {
+    match model {
+        None => "unknown",
+        Some(super::SECONDARY_SENTINEL) if source != "kimi" => "unknown",
+        Some(name) => safe_model(name),
+    }
+}
+
 fn integer(value: u64) -> rusqlite::Result<i64> {
     i64::try_from(value).map_err(|_| rusqlite::Error::InvalidQuery)
+}
+
+fn token_count(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<u64> {
+    u64::try_from(row.get::<_, i64>(column)?).map_err(|_| rusqlite::Error::InvalidQuery)
 }
 
 // With LIMIT 2 SQLite can prefer the (source,id) primary key, scanning all
@@ -237,30 +359,53 @@ where
     // A revision may remove and reinsert the same ID. Its original account
     // still describes the call, including when the current credentials changed.
     let mut previous_accounts = std::collections::HashMap::new();
-    let mut remove = tx.prepare_cached(
-        "DELETE FROM usage WHERE source=?1 AND id=?2 AND account<>'' RETURNING account",
-    )?;
-    let mut put = tx.prepare_cached(
-        "INSERT INTO usage(source,id,account,session,parent,time,day,model,tokens,input,output,cache,rate_input,rate_cache,file_alias,workflow,copy_proof)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)
-         ON CONFLICT DO UPDATE SET
-           session=COALESCE(excluded.session,usage.session), parent=COALESCE(excluded.parent,usage.parent),
-           workflow=COALESCE(excluded.workflow,usage.workflow),
-           time=excluded.time, day=excluded.day, model=excluded.model, tokens=excluded.tokens,
-           input=excluded.input, output=excluded.output, cache=excluded.cache,
-           rate_input=excluded.rate_input,rate_cache=excluded.rate_cache
-         WHERE usage.account<>''",
-    )?;
-    let mut evidence = tx.prepare_cached(
+    // These four statements live through the entire loop. This connection
+    // only writes one batch. Release them before coverage and aggregation.
+    let mut remove = tx
+        .prepare("DELETE FROM usage WHERE source=?1 AND id=?2 AND account<>'' RETURNING account")?;
+    // A lost or obsolete checkpoint can replay the entire ledger. Do not
+    // rewrite all dimension indexes for an unchanged row. IS NOT compares
+    // NULLs too. Use exactly the same merge for the comparison and update.
+    const FIELDS: &str = "(session,parent,workflow,time,day,model,tokens,input,output,cache,
+         rate_input,rate_cache,project,project_name,agent,raw_input,cache_write,reasoning,complete)";
+    const MERGED: &str = "(COALESCE(excluded.session,usage.session),
+         COALESCE(excluded.parent,usage.parent),COALESCE(excluded.workflow,usage.workflow),
+         excluded.time,excluded.day,excluded.model,excluded.tokens,
+         excluded.input,excluded.output,excluded.cache,excluded.rate_input,excluded.rate_cache,
+         excluded.project,excluded.project_name,excluded.agent,excluded.raw_input,
+         excluded.cache_write,excluded.reasoning,excluded.complete)";
+    let mut put = tx.prepare(&format!(
+        "INSERT INTO usage(source,id,account,session,parent,time,day,model,tokens,input,output,cache,rate_input,rate_cache,file_alias,workflow,copy_proof,
+                         project,project_name,agent,raw_input,cache_write,reasoning,complete)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24)
+         ON CONFLICT DO UPDATE SET {FIELDS}={MERGED}
+         WHERE usage.account<>'' AND {FIELDS} IS NOT {MERGED}"
+    ))?;
+    let mut evidence = tx.prepare(
         "INSERT INTO identity_evidence VALUES (?1,?2,?3) ON CONFLICT(kind,id)
          DO UPDATE SET data=excluded.data",
     )?;
-    let mut proof_candidates = tx.prepare_cached(COPY_CANDIDATES)?;
+    let mut proof_candidates = tx.prepare(COPY_CANDIDATES)?;
     let mut new_proofs = std::collections::HashSet::new();
     for change in changes {
         match change {
             Change::Evidence(kind, id, value) => {
                 evidence.execute(params![kind, id, value])?;
+            }
+            Change::ZcodeDetails(id, details) => {
+                // Keep the canonical event and its accounting counters
+                // unchanged. Supplemental labels are reversible on unpair.
+                tx.prepare_cached(
+                    "UPDATE usage SET project=?2,project_name=?3,agent=?4,cache_write=?5
+                   WHERE source='zcode' AND id=?1 AND account<>''",
+                )?
+                .execute(params![
+                    id,
+                    details.project.as_ref().map(|p| &p.id),
+                    details.project.as_ref().and_then(|p| p.name.as_ref()),
+                    details.agent,
+                    details.cache_write.map(integer).transpose()?,
+                ])?;
             }
             Change::PairSpans(link, spans) => {
                 tx.prepare_cached("DELETE FROM pair_span WHERE link=?1")?
@@ -279,10 +424,14 @@ where
                     previous_accounts.insert(key, account);
                 }
             }
-            Change::Put(account, event) => {
+            Change::Put(account, event) | Change::Wire(account, event, _) => {
+                let wire = match change {
+                    Change::Wire(_, _, labels) => Some(labels.as_ref()),
+                    _ => None,
+                };
                 let ids = &event.history;
                 if let Some(proof) = &ids.copy_proof {
-                    if !new_proofs.contains(proof) {
+                    if !new_proofs.contains(proof.as_str()) {
                         let matches = proof_candidates
                             .query_map(params![ids.source, proof], |r| {
                                 Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
@@ -290,7 +439,7 @@ where
                             .collect::<rusqlite::Result<Vec<_>>>()?;
                         match matches.as_slice() {
                             [] => {
-                                new_proofs.insert(proof.clone());
+                                new_proofs.insert(proof.as_str());
                             }
                             [(id, alias)]
                                 if id != &ids.key
@@ -311,12 +460,16 @@ where
                     .get(&(&ids.source, &ids.key))
                     .filter(|_| ids.source != "opencode")
                     .unwrap_or(account);
+                let details = ids.details.as_deref();
+                let project = details
+                    .and_then(|d| d.project.as_ref())
+                    .or_else(|| wire.map(|l| &l.project));
                 put.execute(params![
                     ids.source,
                     ids.key,
                     account,
-                    ids.session,
-                    ids.parent,
+                    wire.map(|l| &l.session).or(ids.session.as_ref()),
+                    wire.and_then(|l| l.parent.as_ref()).or(ids.parent.as_ref()),
                     event.ts_ms,
                     day,
                     safe_model(&event.model),
@@ -328,7 +481,19 @@ where
                     integer(event.cache_read)?,
                     ids.file_alias,
                     ids.workflow,
-                    ids.copy_proof
+                    ids.copy_proof,
+                    project.map(|p| &p.id),
+                    project.and_then(|p| p.name.as_ref()),
+                    details
+                        .and_then(|d| d.agent.as_deref())
+                        .or_else(|| wire.map(|l| l.agent)),
+                    details.and_then(|d| d.raw_input).map(integer).transpose()?,
+                    details
+                        .and_then(|d| d.cache_write)
+                        .map(integer)
+                        .transpose()?,
+                    details.and_then(|d| d.reasoning).map(integer).transpose()?,
+                    details.map(|d| d.complete)
                 ])?;
             }
         }
@@ -336,35 +501,108 @@ where
     Ok(())
 }
 
+// Only a committed automatic cleanup invalidates an already open legacy
+// session view. A cached scan may be consumed by either refresh path.
+static AUTOMATIC_CLEANUP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn take_automatic_cleanup() -> bool {
+    AUTOMATIC_CLEANUP.swap(false, std::sync::atomic::Ordering::AcqRel)
+}
+
 pub(super) fn commit<Tz: TimeZone>(
-    state_path: &Path,
+    mut db: Connection,
     state: &mut ScanState,
-    today: NaiveDate,
+    at: &chrono::DateTime<Tz>,
+    sources: &[super::LocalSourceHealth],
     tz: &Tz,
 ) -> rusqlite::Result<()>
 where
     Tz::Offset: std::fmt::Display,
 {
-    let mut db = open(state_path)?;
+    let today = at.date_naive();
     // A large import touches several indexes. Use a connection-local
     // page cache sized for the import instead of repeatedly spilling pages.
     if state.history_changes.len() >= 4_096 {
         db.pragma_update(None, "cache_size", -32_768)?;
     }
-    let tx = db.transaction()?;
+    // With the count trigger and the dimension indexes, SQLite can spill
+    // a statement journal for *each* single-row upsert. The bundled pager
+    // picks its subjournal medium at BEGIN. Restore the default immediately
+    // for the potentially large GROUP BY. Never change journal_mode/sync.
+    // For small deltas keep the default. The in-memory subjournal has
+    // measurable fixed overhead even when only a few rows have changed.
+    let single_rows = state.history_changes.len() >= 64
+        && state
+            .history_changes
+            .iter()
+            .all(|c| matches!(c, Change::Put(..) | Change::Wire(..)));
+    if single_rows {
+        db.pragma_update(None, "temp_store", "MEMORY")?;
+    }
+    let mut tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    if single_rows {
+        tx.pragma_update(None, "temp_store", "DEFAULT")?;
+        // Check under the writer lock. Retention can erase an unbounded
+        // number of rows in one statement. Restart with the normal pager
+        // before writing anything if such a cleanup is possible.
+        if tx.query_row(
+            "SELECT retention IS NOT NULL FROM statistics_meta WHERE id=1",
+            [],
+            |r| r.get::<_, bool>(0),
+        )? {
+            tx.rollback()?;
+            tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        }
+    }
     let mut generation: i64 = tx.query_row("SELECT value FROM generation", [], |r| r.get(0))?;
-    if !state.history_changes.is_empty() {
+    let changed = !state.history_changes.is_empty();
+    if changed {
         write(&tx, &state.history_changes, tz)?;
+    }
+    let expired = super::statistics::retention::automatic(&tx, state, at)?;
+    if changed || expired {
         generation += 1;
         tx.execute("UPDATE generation SET value=?1", [generation])?;
     }
+    super::statistics::coverage::observe(&tx, at, sources)?;
     if generation != state.history_generation {
         load_buckets(&tx, state, today)?;
     }
     tx.commit()?;
+    if expired {
+        AUTOMATIC_CLEANUP.store(true, std::sync::atomic::Ordering::Release);
+    }
     state.history_generation = generation;
-    state.history_changes.clear();
+    state.history_changes = Vec::new();
     Ok(())
+}
+
+/// Health and failure fallback must never revive a stale aggregate after
+/// committed cleanup or owner transfer, even if the cursor rename failed.
+pub(super) fn verified_cache(path: &Path, today: NaiveDate) -> ScanState {
+    let load = || -> rusqlite::Result<ScanState> {
+        let saved = super::state::load_state(path);
+        let Some(db) = reader(path)? else {
+            return Ok(if saved.history_generation == 0 {
+                saved
+            } else {
+                super::state::fresh_state()
+            });
+        };
+        db.busy_timeout(std::time::Duration::ZERO)?;
+        db.execute_batch("BEGIN")?;
+        let generation: i64 = db.query_row("SELECT value FROM generation", [], |r| r.get(0))?;
+        if saved.history_generation == generation {
+            return Ok(saved);
+        }
+        let mut state = super::state::fresh_state();
+        load_buckets(&db, &mut state, today)?;
+        Ok(state)
+    };
+    load().unwrap_or_else(|_| {
+        tracing::warn!("Could not verify cached local usage totals");
+        super::state::fresh_state()
+    })
 }
 
 /// Durable identities are loaded only for observations encountered by this scan.
@@ -376,15 +614,23 @@ pub(super) struct Evidence {
 impl Evidence {
     pub fn open(state_path: &Path, state: &mut ScanState) -> Self {
         let result = (|| {
-            let Some(mut db) = reader(state_path)? else {
+            let path = path_for(state_path);
+            if matches!(path.try_exists(), Ok(false)) {
                 return Ok(None);
-            };
+            }
+            // A prior scan can have spilled uncommitted pages. A read-only
+            // connection cannot roll them back, so the very first query
+            // could fail on every retry. Never create a ledger at this stage.
+            // This connection stays on the scan thread. Match the normal
+            // rusqlite writer's mutex policy, without CREATE or URI parsing.
+            let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+            let mut db = Connection::open_with_flags(path, flags)?;
             let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
             if version < 7 {
-                db = open(state_path)?;
+                db = prepare_writer(db)?;
             }
             // Reuse one SQLite read snapshot for the indexed lookups in this scan.
-            // Drop it before committing so it cannot block the writer.
+            // End it before starting the write transaction.
             db.execute_batch("BEGIN")?;
             let generation: i64 = db.query_row("SELECT value FROM generation", [], |r| r.get(0))?;
             if generation != state.history_generation {
@@ -401,8 +647,18 @@ impl Evidence {
         }
     }
 
-    pub fn ready(self) -> bool {
-        !self.failed.get()
+    pub fn writer(self, state_path: &Path) -> rusqlite::Result<Connection> {
+        if self.failed.get() {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        let Some(db) = self.db else {
+            return open(state_path);
+        };
+        // End the read snapshot even in WAL mode. The subsequent IMMEDIATE
+        // transaction must see any cleanup that committed in the meantime.
+        db.execute_batch("ROLLBACK")?;
+        db.flush_prepared_statement_cache();
+        prepare_writer(db)
     }
 
     fn read<T>(&self, query: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> Option<T> {
@@ -428,6 +684,16 @@ impl Evidence {
         .flatten()
     }
 
+    pub fn erased(&self, source: &str, id: &str) -> bool {
+        self.read(|db| {
+            db.prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM usage WHERE source=?1 AND id=?2 AND account='')",
+            )?
+            .query_row(params![source, id], |row| row.get(0))
+        })
+        .unwrap_or(false)
+    }
+
     pub fn links(&self, span: &str) -> Vec<String> {
         self.read(|db| {
             let mut stmt = db.prepare_cached("SELECT link FROM pair_span WHERE span=?1")?;
@@ -438,7 +704,11 @@ impl Evidence {
     }
 }
 
-fn load_buckets(db: &Connection, state: &mut ScanState, today: NaiveDate) -> rusqlite::Result<()> {
+pub(super) fn load_buckets(
+    db: &Connection,
+    state: &mut ScanState,
+    today: NaiveDate,
+) -> rusqlite::Result<()> {
     for bucket in state.buckets.values_mut() {
         *bucket = super::UsageAggregator {
             step_samples: std::mem::take(&mut bucket.step_samples),
@@ -463,26 +733,31 @@ fn load_buckets(db: &Connection, state: &mut ScanState, today: NaiveDate) -> rus
 
 fn load_daily(db: &Connection, state: &mut ScanState, cutoff: NaiveDate) -> rusqlite::Result<()> {
     let mut grouped = db.prepare(
-        "SELECT account,day,model,sum(tokens),sum(rate_input),sum(rate_cache)
-         FROM usage WHERE day >= ?1 AND account<>'' GROUP BY account,day,model",
+        "SELECT account,day,model,sum(tokens),sum(rate_input),sum(rate_cache),source
+         FROM usage WHERE day >= ?1 AND account<>'' GROUP BY account,day,model,source",
     )?;
     let mut rows = grouped.query([cutoff.to_string()])?;
     while let Some(row) = rows.next()? {
         let account: String = row.get(0)?;
         let day: String = row.get(1)?;
-        let model: String = row.get(2)?;
-        let tokens = row.get::<_, i64>(3)? as u64;
+        let model: Option<String> = row.get(2)?;
+        let model = ledger_model(&row.get::<_, String>(6)?, model.as_deref());
+        let tokens = token_count(row, 3)?;
         let input = row.get::<_, i64>(4)? as u64;
         let cache = row.get::<_, i64>(5)? as u64;
         let bucket = state.buckets.entry(account).or_default();
         *bucket.by_date.entry(day.clone()).or_default() += tokens;
         *bucket.by_date_input.entry(day.clone()).or_default() += input;
         *bucket.by_date_cache_read.entry(day.clone()).or_default() += cache;
-        bucket
+        let total = bucket
             .by_date_model
             .entry(day)
             .or_default()
-            .insert(model, tokens);
+            .entry(model.to_owned())
+            .or_default();
+        *total = total
+            .checked_add(tokens)
+            .ok_or(rusqlite::Error::InvalidQuery)?;
     }
     Ok(())
 }
@@ -490,7 +765,7 @@ fn load_daily(db: &Connection, state: &mut ScanState, cutoff: NaiveDate) -> rusq
 /// Startup only. Do not use the versioned cursor file, advance cursors, or
 /// populate SCAN_CACHE: the scanner still needs to validate the sources.
 pub fn preview(accounts: Vec<String>) -> std::collections::HashMap<String, super::LocalUsageStats> {
-    if accounts.is_empty() || super::latest_view().is_some() {
+    if accounts.is_empty() || super::cache_guard().is_some() {
         return Default::default();
     }
     let now = chrono::Local::now();
@@ -583,13 +858,10 @@ pub(super) fn erase_account(state_path: &Path, account: &str) -> rusqlite::Resul
         return Ok(());
     }
     let mut db = open(state_path)?;
-    let tx = db.transaction()?;
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     super::zcode_attribution::forget_account(&tx, account)?;
-    let changed = tx.execute(
-        "UPDATE usage SET account='',session=NULL,parent=NULL,workflow=NULL,time=0,day='',model='',
-            tokens=0,input=NULL,output=NULL,cache=NULL,rate_input=0,rate_cache=0 WHERE account=?1",
-        [account],
-    )?;
+    let mut state = super::state::load_state(state_path);
+    let changed = super::statistics::retention::erase_account_rows(&tx, &mut state, account)?;
     if changed != 0 {
         tx.execute("UPDATE generation SET value=value+1", [])?;
         let encoded = serde_json::to_string(account).expect("account is serializable");
@@ -601,7 +873,16 @@ pub(super) fn erase_account(state_path: &Path, account: &str) -> rusqlite::Resul
         )?;
         tx.execute("DELETE FROM account_count WHERE account=?1", [account])?;
     }
-    tx.commit()
+    tx.commit()?;
+    if changed != 0 && state_path.is_file() {
+        // The old cursor generation must stay stale: a previously pending
+        // contribution may still refer to the removed owner.
+        state.buckets.remove(account);
+        if super::state::save_state(state_path, &state).is_err() {
+            tracing::warn!("Could not invalidate the removed account's scan cursor");
+        }
+    }
+    Ok(())
 }
 
 pub fn size() -> Option<u64> {
@@ -666,25 +947,38 @@ fn recent_at(db: &Connection, today: NaiveDate) -> rusqlite::Result<Vec<RecentUs
            sum(CASE WHEN day=?3 THEN tokens ELSE 0 END), sum(tokens)
          FROM usage WHERE day BETWEEN ?1 AND ?2 GROUP BY 1,2,3",
     )?;
-    let rows = stmt.query_map(
-        rusqlite::params![
-            start.to_string(),
-            today.to_string(),
-            yesterday.to_string(),
-            super::UNASSIGNED_BUCKET
-        ],
-        |row| {
-            Ok(RecentUsage {
-                source: row.get(0)?,
-                account: row.get(1)?,
-                model: row.get(2)?,
-                today: row.get::<_, i64>(3)? as u64,
-                yesterday: row.get::<_, i64>(4)? as u64,
-                week: row.get::<_, i64>(5)? as u64,
-            })
-        },
-    )?;
-    rows.collect()
+    let mut rows = stmt.query(params![
+        start.to_string(),
+        today.to_string(),
+        yesterday.to_string(),
+        super::UNASSIGNED_BUCKET
+    ])?;
+    let mut groups = std::collections::BTreeMap::new();
+    while let Some(row) = rows.next()? {
+        let source = dimensions::source(&row.get::<_, String>(0)?).to_owned();
+        let account = dimensions::account(&row.get::<_, String>(1)?).into_owned();
+        let model: Option<String> = row.get(2)?;
+        let model = ledger_model(&source, model.as_deref()).to_owned();
+        let totals = groups.entry((source, account, model)).or_insert([0u64; 3]);
+        for (i, total) in totals.iter_mut().enumerate() {
+            *total = total
+                .checked_add(token_count(row, i + 3)?)
+                .ok_or(rusqlite::Error::InvalidQuery)?;
+        }
+    }
+    Ok(groups
+        .into_iter()
+        .map(
+            |((source, account, model), [today, yesterday, week])| RecentUsage {
+                source,
+                account,
+                model,
+                today,
+                yesterday,
+                week,
+            },
+        )
+        .collect())
 }
 
 #[cfg(test)]
@@ -733,6 +1027,20 @@ fn recent_usage_groups_both_dimensions_from_the_same_ledger() {
 
 const PAGE_SIZE: usize = 30;
 
+// Only needed for drilling into an invalid historical owner. Ordinary
+// accounts still use their original indexed equality predicate.
+pub(super) fn masked_owner(db: &Connection, key: &str) -> rusqlite::Result<Option<String>> {
+    let mut stmt = db.prepare("SELECT DISTINCT account FROM usage WHERE account<>''")?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let value: String = row.get(0)?;
+        if dimensions::account(&value) == key {
+            return Ok(Some(value));
+        }
+    }
+    Ok(None)
+}
+
 pub(super) fn query_at(state_path: &Path, filter: HistoryFilter) -> rusqlite::Result<HistoryPage> {
     let mut page = HistoryPage::default();
     let Some(db) = reader(state_path)? else {
@@ -740,9 +1048,29 @@ pub(super) fn query_at(state_path: &Path, filter: HistoryFilter) -> rusqlite::Re
     };
     let mut predicates = vec!["account<>''"];
     let mut args: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
+    let sources = dimensions::SOURCES.join("','");
+    let other_source = format!("source NOT IN ('{sources}')");
+    let source = match filter.source.as_deref() {
+        Some(dimensions::UNKNOWN) => {
+            predicates.push(&other_source);
+            None
+        }
+        Some(key) if dimensions::source(key) != key => return Ok(page),
+        _ => filter.source,
+    };
+    let account = match filter.account.as_deref() {
+        Some(key) if key.starts_with(dimensions::MASKED_OWNER) => {
+            let Some(value) = masked_owner(&db, key)? else {
+                return Ok(page);
+            };
+            Some(value)
+        }
+        Some(key) if dimensions::account(key) != key => return Ok(page),
+        _ => filter.account,
+    };
     for (comparison, value) in [
-        ("account = ?", filter.account),
-        ("source = ?", filter.source),
+        ("account = ?", account),
+        ("source = ?", source),
         ("day >= ?", filter.from.map(|d| d.to_string())),
         ("day <= ?", filter.to.map(|d| d.to_string())),
         ("session = ?", filter.related_session),
@@ -767,7 +1095,7 @@ pub(super) fn query_at(state_path: &Path, filter: HistoryFilter) -> rusqlite::Re
     let params = rusqlite::params_from_iter(args.iter().map(Box::as_ref));
     if detail {
         let mut stmt = db.prepare(&format!(
-            "SELECT time,model,input,output,cache,tokens FROM usage {where_clause}
+            "SELECT time,model,input,output,cache,tokens,source FROM usage {where_clause}
              ORDER BY time DESC,source,id LIMIT {} OFFSET ?",
             PAGE_SIZE + 1
         ))?;
@@ -775,7 +1103,11 @@ pub(super) fn query_at(state_path: &Path, filter: HistoryFilter) -> rusqlite::Re
             .query_map(params, |r| {
                 Ok(Call {
                     time: r.get(0)?,
-                    model: r.get(1)?,
+                    model: ledger_model(
+                        &r.get::<_, String>(6)?,
+                        r.get::<_, Option<String>>(1)?.as_deref(),
+                    )
+                    .to_owned(),
                     input: r.get(2)?,
                     output: r.get(3)?,
                     cache: r.get(4)?,
@@ -787,9 +1119,10 @@ pub(super) fn query_at(state_path: &Path, filter: HistoryFilter) -> rusqlite::Re
         page.calls.truncate(PAGE_SIZE);
     } else {
         let mut stmt = db.prepare(&format!(
-            "SELECT session,source,account,max(parent),max(time),sum(tokens),count(*),max(workflow)
-             FROM usage {where_clause} GROUP BY account,source,session
-             ORDER BY max(time) DESC,account,source,session LIMIT {} OFFSET ?",
+            "SELECT session,CASE WHEN {other_source} THEN 'unknown' ELSE source END AS public_source,
+                account,max(parent),max(time),sum(tokens),count(*),max(workflow)
+             FROM usage {where_clause} GROUP BY account,public_source,session
+             ORDER BY max(time) DESC,account,public_source,session LIMIT {} OFFSET ?",
             PAGE_SIZE + 1
         ))?;
         page.sessions = stmt
@@ -797,7 +1130,7 @@ pub(super) fn query_at(state_path: &Path, filter: HistoryFilter) -> rusqlite::Re
                 Ok(Session {
                     session: r.get(0)?,
                     source: r.get(1)?,
-                    account: r.get(2)?,
+                    account: dimensions::account(&r.get::<_, String>(2)?).into_owned(),
                     parent: r.get(3)?,
                     latest: r.get(4)?,
                     tokens: r.get(5)?,

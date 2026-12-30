@@ -62,14 +62,20 @@ function displayPercent(pct: number, threshold: number): string {
   return String(pct);
 }
 
-export function widgetTime(seconds: number | null, locale: "zh" | "en", detailed = false): string | null {
-  if (seconds === null) return null;
-  const date = new Date(seconds * 1000);
-  if (!Number.isFinite(date.getTime())) return null;
-  return new Intl.DateTimeFormat(locale, {
-    month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hourCycle: "h23",
-    ...(detailed ? { year: "numeric", timeZoneName: "short" } : {}),
-  }).format(date);
+// Limit reuse to one render so a system time zone change is picked up on
+// the next update. Missing or expired windows need no formatter at all.
+export function widgetClock(locale: "zh" | "en", detailed = false) {
+  let clock: Intl.DateTimeFormat | undefined;
+  return (seconds: number | null): string | null => {
+    if (seconds === null) return null;
+    const date = new Date(seconds * 1000);
+    if (!Number.isFinite(date.getTime())) return null;
+    clock ??= new Intl.DateTimeFormat(locale, {
+      month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hourCycle: "h23",
+      ...(detailed ? { year: "numeric", timeZoneName: "short" } : {}),
+    });
+    return clock.format(date);
+  };
 }
 
 function currencyUnit(currency: string | null): string {
@@ -229,10 +235,11 @@ export function WidgetVisuals({ state, view, now }: {
   if (view === "rail") {
     const railLive = displayedFreshness === "live";
     const heading = railLive ? t(isBalance ? "widget.balance" : "widget.remaining") : freshnessLabel;
+    const timeLabel = widgetClock(resolveLang(i18n.language));
     const rows = windows.map((window) => {
       const seconds = window.resetAt;
       const expired = widgetResetPassed(seconds, now);
-      const time = !expired ? widgetTime(seconds, resolveLang(i18n.language)) : null;
+      const time = !expired ? timeLabel(seconds) : null;
       return {
         ...window,
         reset: seconds !== null && time !== null ? { seconds, label: t("widget.resetAt", { time }) } : null,

@@ -1,6 +1,6 @@
-import { useId, useMemo, useState, type KeyboardEvent, type PointerEvent } from "react";
+import { useId, useMemo, useState, type KeyboardEvent, type PointerEvent, type ReactElement } from "react";
 import { useTranslation } from "react-i18next";
-import type { HistoryPoint } from "../types";
+import { sampleCount, sampleTime, sampleValue, type History } from "../historyBuffer";
 import "./trend.css";
 
 const DAY = 24 * 3600;
@@ -20,8 +20,25 @@ const SERIES = [
   { field: "five_hour", label: "trend.legend5h", color: "var(--accent-2)" },
 ] as const;
 
-type Entry = { kind: "sample"; point: HistoryPoint; time: number }
-  | { kind: "gap"; from: number; to: number; time: number };
+type Gap = { from: number; to: number; t: number };
+// Actual samples stay in the single IPC buffer. Navigation stores row numbers
+// and the few missing intervals, with no per-point object reconstruction.
+type Entry = number | Gap;
+const EMPTY: History = [];
+
+// Samples are stably time-ordered, with each gap between its neighbours.
+// Keep the first row on a timestamp tie, including after a refresh.
+function lowerBound(points: History, entries: Entry[], time: number) {
+  let lo = 0, hi = entries.length;
+  while (lo < hi) {
+    const mid = Math.floor((lo + hi) / 2);
+    const entry = entries[mid];
+    const at = typeof entry === "number" ? sampleTime(points, entry) : entry.t;
+    if (at < time) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
 
 interface AxisTick {
   x: number;
@@ -87,12 +104,49 @@ function layoutAxisLabels(ticks: AxisTick[], nowLabel: string) {
 
 const y = (pct: number) => BOTTOM - (BOTTOM - TOP) * Math.min(100, Math.max(0, pct)) / 100;
 
-export function TrendCard({ points, weekly = true, monthly = false }: {
-  points: HistoryPoint[] | null;
+function plot(history: History, entries: Entry[], series: typeof SERIES[number], start: number, xLabels?: string[]) {
+  // Only the SVG output survives. A missing component and a time gap both
+  // break the line. Keep unrounded coordinates for singletons and endpoints.
+  const segments: ReactElement[] = [];
+  const points: string[] = [];
+  let cx = 0, cy = 0;
+  function flush() {
+    if (!points.length) return;
+    const key = segments.length;
+    segments.push(points.length === 1
+      ? <circle key={key} cx={cx} cy={cy} r="1.5" />
+      : <polyline key={key} points={points.join(" ")} fill="none" strokeWidth="1.8" strokeLinejoin="round" strokeLinecap="round" />);
+    points.length = 0;
+  }
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
+    if (typeof entry !== "number") {
+      flush();
+      continue;
+    }
+    const pct = sampleValue(history, entry, series.field);
+    if (pct == null) {
+      flush();
+      continue;
+    }
+    cx = LEFT + (sampleTime(history, entry) - start) / DAY * (RIGHT - LEFT);
+    cy = y(pct);
+    const label = xLabels ? (xLabels[i] ??= cx.toFixed(2)) : cx.toFixed(2);
+    points.push(`${label},${cy.toFixed(2)}`);
+  }
+  flush();
+  return <g key={series.field} fill={series.color} stroke={series.color}>
+    {segments}{segments.length > 0 && <circle cx={cx} cy={cy} r="2.2" stroke="var(--card-bg)" />}
+  </g>;
+}
+
+export function TrendCard({ points: input, weekly = true, monthly = false }: {
+  points: History | null;
   weekly?: boolean;
   monthly?: boolean;
 }) {
   const { t, i18n } = useTranslation();
+  const points = input ?? EMPTY;
   const uid = useId();
   const [selectedTime, setSelectedTime] = useState<number | null>(null);
   const end = Math.floor(Date.now() / 1000);
@@ -106,26 +160,63 @@ export function TrendCard({ points, weekly = true, monthly = false }: {
   }), [i18n.language]);
   const enabled = useMemo(() => SERIES.filter(s =>
     s.field === "weekly" ? weekly : s.field === "monthly" ? monthly : true), [weekly, monthly]);
-  const samples = useMemo(() => (points ?? []).filter(p => p.t >= start && p.t <= end &&
-    enabled.some(s => p[s.field] != null)).sort((a, b) => a.t - b.t), [points, start, end, enabled]);
-  const series = enabled.filter(s => samples.some(p => p[s.field] != null));
-
-  const entries = useMemo(() => {
-    const list: Entry[] = [];
-    function addGap(from: number, to: number) {
-      if (to - from > GAP) list.push({ kind: "gap", from, to, time: (from + to) / 2 });
+  const { visibleCount, series, entries, gaps } = useMemo(() => {
+    const samples: number[] = [];
+    let sorted = true;
+    const count = sampleCount(points);
+    for (let i = 0; i < count; i++) {
+      const time = sampleTime(points, i);
+      if (time < start || time > end) continue;
+      if (enabled.every(s => sampleValue(points, i, s.field) == null)) continue;
+      if (samples.length && time < sampleTime(points, samples[samples.length - 1])) sorted = false;
+      samples.push(i);
+    }
+    if (!sorted) samples.sort((a, b) => sampleTime(points, a) - sampleTime(points, b));
+    const series = enabled.filter(s => samples.some(i => sampleValue(points, i, s.field) != null));
+    // Share the ordered row indices with keyboard and pointer navigation.
+    // Only allocate a second list if a gap needs to be inserted.
+    let entries: Entry[] = samples;
+    const gaps: Gap[] = [];
+    function addGap(from: number, to: number, before: number) {
+      if (to - from <= GAP) return;
+      if (entries === samples) entries = samples.slice(0, before);
+      const gap = { from, to, t: (from + to) / 2 };
+      gaps.push(gap);
+      entries.push(gap);
     }
     let previous = start;
-    for (const point of samples) {
-      addGap(previous, point.t);
-      list.push({ kind: "sample", point, time: point.t });
-      previous = point.t;
+    for (let i = 0; i < samples.length; i++) {
+      const row = samples[i];
+      const time = sampleTime(points, row);
+      addGap(previous, time, i);
+      if (entries !== samples) entries.push(row);
+      previous = time;
     }
-    addGap(previous, end);
-    return list;
-  }, [samples, start, end]);
+    addGap(previous, end, samples.length);
+    return { visibleCount: samples.length, series, entries, gaps };
+  }, [points, start, end, enabled]);
 
-  const index = entries.findIndex(entry => entry.time === selectedTime);
+  // The legend depends on the visible series and the language, not the cursor.
+  const legend = useMemo(() => (
+    <div className="usage-head">
+      <span className="usage-title">{t("trend.title")}</span>
+      <span className="trend-legend">{series.map(s => (
+        <span key={s.field} className="trend-legend-item">
+          <span className="trend-chip" style={{ background: s.color }} />{t(s.label)}
+        </span>
+      ))}</span>
+    </div>
+  ), [series, t]);
+  const curves = useMemo(() => {
+    if (visibleCount < 2) return null;
+    // Only share formatted x coordinates inside this draw, never across
+    // clock ticks. Circles still use unrounded coordinates.
+    const labels = series.length > 1 ? new Array<string>(entries.length) : undefined;
+    return series.map(s => plot(points, entries, s, start, labels));
+  }, [points, entries, series, start, visibleCount]);
+  const timeOf = (entry: Entry) => typeof entry === "number" ? sampleTime(points, entry) : entry.t;
+  const hit = selectedTime === null ? entries.length : lowerBound(points, entries, selectedTime);
+  const index = hit < entries.length && timeOf(entries[hit]) === selectedTime ? hit : -1;
   const active = entries[index];
   const sliderEntry = active ?? entries[entries.length - 1];
   const formatPct = (value?: number | null) => value == null ? t("trend.missing") : `${Number(value.toFixed(1))}%`;
@@ -133,7 +224,7 @@ export function TrendCard({ points, weekly = true, monthly = false }: {
   const yesterday = new Date(today);
   yesterday.setDate(yesterday.getDate() - 1);
   const nowLabel = t("trend.axisNow");
-  const axisTicks = samples.length < 2 ? [] : localTicks(start, end).map(({ date, time, midnight }) => {
+  const axisTicks = visibleCount < 2 ? [] : localTicks(start, end).map(({ date, time, midnight }) => {
     const clock = axisClock.format(date);
     let label = clock;
     if (midnight) {
@@ -146,21 +237,31 @@ export function TrendCard({ points, weekly = true, monthly = false }: {
   });
   const axisLabels = layoutAxisLabels(axisTicks, nowLabel);
   const axisHeight = axisLabels.some(label => label.y === DATE_BASELINE) ? 31 : 18;
-  const heading = (entry: Entry) => entry.kind === "gap"
+  const heading = (entry: Entry) => typeof entry !== "number"
     ? `${sampleClock.format(entry.from * 1000)} – ${sampleClock.format(entry.to * 1000)}`
-    : sampleClock.format(entry.time * 1000);
-  const detail = (entry: Entry) => entry.kind === "gap" ? [t("trend.gap")]
-    : series.map(s => `${t(s.label)} ${formatPct(entry.point[s.field])}`);
+    : sampleClock.format(timeOf(entry) * 1000);
+  const detail = (entry: Entry) => typeof entry !== "number" ? [t("trend.gap")]
+    : series.map(s => `${t(s.label)} ${formatPct(sampleValue(points, entry, s.field))}`);
 
   function inspect(event: PointerEvent<HTMLDivElement>) {
     if (event.buttons !== 0 || event.pointerType === "touch") return;
     const bounds = event.currentTarget.getBoundingClientRect();
     const sx = (event.clientX - bounds.left) / bounds.width * WIDTH;
     const time = start + Math.max(0, Math.min(1, (sx - LEFT) / (RIGHT - LEFT))) * DAY;
-    const gap = entries.find(entry => entry.kind === "gap" && time >= entry.from && time <= entry.to);
-    const nearest = samples.reduce((a, b) => Math.abs(a.t - time) <= Math.abs(b.t - time) ? a : b);
+    const gap = gaps.find(entry => time >= entry.from && time <= entry.to);
+    const pos = lowerBound(points, entries, time);
+    let nearest = Infinity;
+    // There cannot be adjacent gaps. Look one extra slot each way for
+    // the closest real point, preferring the earlier one on a tie.
+    for (let i = Math.max(0, pos - 2); i < Math.min(entries.length, pos + 2); i++) {
+      const row = entries[i];
+      if (typeof row !== "number") continue;
+      const at = sampleTime(points, row);
+      if (Math.abs(at - time) < Math.abs(nearest - time)) nearest = at;
+      if (at >= time) break;
+    }
     // Give each real sample a one-pixel hit target at the edge of a gap.
-    setSelectedTime(gap && Math.abs(x(nearest.t) - sx) > 1 ? gap.time : nearest.t);
+    setSelectedTime(gap && Math.abs(x(nearest) - sx) > 1 ? gap.t : nearest);
   }
   function navigate(event: KeyboardEvent<HTMLDivElement>) {
     let next = index < 0 ? entries.length - 1 : index;
@@ -174,39 +275,31 @@ export function TrendCard({ points, weekly = true, monthly = false }: {
     }
     event.preventDefault();
     event.stopPropagation();
-    setSelectedTime(entries[Math.min(entries.length - 1, Math.max(0, next))].time);
+    setSelectedTime(timeOf(entries[Math.min(entries.length - 1, Math.max(0, next))]));
   }
 
-  if (samples.length === 0) return null;
+  if (visibleCount === 0) return null;
   return (
     <div className="pcard trend-card">
-      <div className="usage-head">
-        <span className="usage-title">{t("trend.title")}</span>
-        <span className="trend-legend">{series.map(s => (
-          <span key={s.field} className="trend-legend-item">
-            <span className="trend-chip" style={{ background: s.color }} />{t(s.label)}
-          </span>
-        ))}</span>
-      </div>
-      {samples.length < 2 ? <p className="trend-empty">{t("trend.empty")}</p> : (
+      {legend}
+      {visibleCount < 2 ? <p className="trend-empty">{t("trend.empty")}</p> : (
         <>
           <div className="trend-inspector" tabIndex={0} role="slider"
             aria-label={t("trend.ariaLabel")} aria-valuemin={1} aria-valuemax={entries.length}
             aria-valuenow={index < 0 ? entries.length : index + 1}
             aria-valuetext={[heading(sliderEntry), ...detail(sliderEntry)].join(", ")}
             onPointerMove={inspect} onPointerLeave={() => setSelectedTime(null)}
-            onFocus={() => setSelectedTime(entries[entries.length - 1].time)}
+            onFocus={() => setSelectedTime(timeOf(entries[entries.length - 1]))}
             onBlur={() => setSelectedTime(null)} onKeyDown={navigate}>
             <svg className="trend-chart" viewBox={`0 0 ${WIDTH} 64`} aria-hidden>
               <defs><pattern id={uid} width="5" height="5" patternUnits="userSpaceOnUse">
                 <path d="M-1,1 L1,-1 M0,5 L5,0 M4,6 L6,4" className="trend-hatch" />
               </pattern></defs>
-              {entries.map(entry => {
-                if (entry.kind !== "gap") return null;
+              {gaps.map(entry => {
                 const width = x(entry.to) - x(entry.from);
-                return <g key={entry.time}>
+                return <g key={entry.t}>
                   <rect x={x(entry.from)} y={TOP} width={width} height={BOTTOM - TOP} fill={`url(#${uid})`} />
-                  {width >= 38 && <text className="trend-gap-label" x={x(entry.time)} y={(TOP + BOTTOM) / 2} textAnchor="middle" dominantBaseline="middle">
+                  {width >= 38 && <text className="trend-gap-label" x={x(entry.t)} y={(TOP + BOTTOM) / 2} textAnchor="middle" dominantBaseline="middle">
                     {t("trend.gapShort")}
                   </text>}
                 </g>;
@@ -220,33 +313,16 @@ export function TrendCard({ points, weekly = true, monthly = false }: {
               {axisTicks.filter(tick => tick.midnight).map(tick => (
                 <line key={tick.x} className="trend-midnight" x1={tick.x} x2={tick.x} y1={TOP} y2={BOTTOM} />
               ))}
-              {series.map(s => {
-                const segments: { x: number; y: number }[][] = [];
-                let penUp = true;
-                for (const entry of entries) {
-                  const pct = entry.kind === "sample" ? entry.point[s.field] : null;
-                  if (pct == null) { penUp = true; continue; }
-                  if (penUp) segments.push([]);
-                  segments[segments.length - 1].push({ x: x(entry.time), y: y(pct) });
-                  penUp = false;
-                }
-                const finalSegment = segments[segments.length - 1];
-                const last = finalSegment?.[finalSegment.length - 1];
-                return <g key={s.field} fill={s.color} stroke={s.color}>{segments.map((segment, i) => (
-                  segment.length === 1 ? <circle key={i} cx={segment[0].x} cy={segment[0].y} r="1.5" /> :
-                  <polyline key={i} points={segment.map(p => `${p.x.toFixed(2)},${p.y.toFixed(2)}`).join(" ")}
-                    fill="none" strokeWidth="1.8" strokeLinejoin="round" strokeLinecap="round" />
-                ))}{last && <circle cx={last.x} cy={last.y} r="2.2" stroke="var(--card-bg)" />}</g>;
-              })}
-              {active?.kind === "sample" && <g>
-                <line className="trend-cursor" x1={x(active.time)} x2={x(active.time)} y1={TOP} y2={BOTTOM} />
+              {curves}
+              {typeof active === "number" && <g>
+                <line className="trend-cursor" x1={x(timeOf(active))} x2={x(timeOf(active))} y1={TOP} y2={BOTTOM} />
                 {series.map(s => {
-                  const value = active.point[s.field];
-                  return value == null ? null : <circle key={s.field} cx={x(active.time)} cy={y(value)} r="3" fill={s.color} stroke="var(--card-bg)" />;
+                  const value = sampleValue(points, active, s.field);
+                  return value == null ? null : <circle key={s.field} cx={x(timeOf(active))} cy={y(value)} r="3" fill={s.color} stroke="var(--card-bg)" />;
                 })}
               </g>}
             </svg>
-            {active && <div className={`trend-readout ${x(active.time) < 160 ? "at-right" : ""}`} aria-hidden>
+            {active !== undefined && <div className={`trend-readout ${x(timeOf(active)) < 160 ? "at-right" : ""}`} aria-hidden>
               <strong>{heading(active)}</strong>
               <span>{detail(active).join(" · ")}</span>
             </div>}

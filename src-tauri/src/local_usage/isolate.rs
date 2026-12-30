@@ -14,6 +14,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Instant;
 
+#[cfg(test)]
+mod preparation_tests;
+
 /// 同标签在飞登记表：标签 → 完成标志
 static IN_FLIGHT: Mutex<Option<HashMap<String, Arc<AtomicBool>>>> = Mutex::new(None);
 
@@ -70,9 +73,19 @@ pub(super) struct Pending<T> {
 }
 
 /// 在独立线程启动可能阻塞的 `job`，不等待
+#[cfg(test)]
 pub(super) fn start<T: Send + 'static>(
     label: &str,
     job: impl FnOnce() -> T + Send + 'static,
+) -> Result<Pending<T>, StartError> {
+    start_prepared(label, || job)
+}
+
+/// 先认领目录，再在调用线程准备游标。准备期间不持登记锁；
+/// 只有独立的切片随任务进入可能超时的线程。
+pub(super) fn start_prepared<T: Send + 'static, F: FnOnce() -> T + Send + 'static>(
+    label: &str,
+    prepare: impl FnOnce() -> F,
 ) -> Result<Pending<T>, StartError> {
     let flag = {
         let mut guard = registry();
@@ -92,6 +105,7 @@ pub(super) fn start<T: Send + 'static>(
         label: label.to_string(),
         flag,
     };
+    let job = prepare();
     let spawned = std::thread::Builder::new()
         .name("kcb-scan-isolated".to_string())
         .spawn(move || {

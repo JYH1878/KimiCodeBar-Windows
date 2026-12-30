@@ -163,6 +163,11 @@ pub(super) fn parse_line_classified(line: &str) -> Parsed<Record> {
         value["requestId"] = context["requestId"].clone();
         value["completedAt"] = value["timestamp"].take();
         value["startedAt"] = context["startedAt"].clone();
+        for key in ["cwd", "agentId", "projectId"] {
+            if value[key].is_null() {
+                value[key] = context[key].clone();
+            }
+        }
     }
     let Some(usage) = value
         .get("response")
@@ -204,6 +209,26 @@ pub(super) fn parse_line_classified(line: &str) -> Parsed<Record> {
     history.input = usage["inputTokens"].as_u64();
     history.output = usage["outputTokens"].as_u64();
     history.cache = usage["cacheReadTokens"].as_u64();
+    let complete = history.input.is_some() && history.output.is_some();
+    let raw_input = history.input;
+    let details = history.details_mut();
+    details.raw_input = raw_input;
+    details.complete = complete;
+    details.cache_write = usage["cacheWriteTokens"]
+        .as_u64()
+        .filter(|&n| n <= input - cache_read);
+    details.project = value["cwd"]
+        .as_str()
+        .and_then(super::dimensions::Project::directory)
+        .or_else(|| {
+            value["projectId"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(|id| super::dimensions::Project::opaque("zcode", id))
+        });
+    details.agent = value["agentId"]
+        .as_str()
+        .and_then(|id| super::dimensions::agent_id("zcode", id));
     let event = UsageEvent {
         ts_ms,
         model: value

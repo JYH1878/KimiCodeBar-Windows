@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { useTranslation } from "react-i18next";
 import type { TFunction } from "i18next";
@@ -47,13 +47,16 @@ export function DeviceLoginSection({ accountId, oauthConfigured, onChanged, auto
   const waitingRef = useRef(false);
   waitingRef.current = deviceLogin?.status === "waiting";
 
-  // 订阅后端推送的登录进度，驱动 waiting → success/error 状态机
+  // Account-card updates replace the callback, not the device flow. Keep
+  // one subscription and dispatch only to the latest committed callback.
+  const changed = useRef(onChanged);
+  useLayoutEffect(() => { changed.current = onChanged; }, [onChanged]);
   useEffect(() => {
     return onDeviceLoginUpdated((state) => {
       setDeviceLogin(state);
-      if (state.status === "success") onChanged();
+      if (state.status === "success") changed.current();
     });
-  }, [onChanged]);
+  }, [accountId]);
 
   // 设置窗被关闭（实际为隐藏复用）时，取消等待中的授权
   useEffect(() => {
@@ -62,7 +65,7 @@ export function DeviceLoginSection({ accountId, oauthConfigured, onChanged, auto
     let cancelled = false;
     getCurrentWindow()
       .onCloseRequested(() => {
-        if (waitingRef.current) void cancelDeviceLogin();
+        if (!cancelled && waitingRef.current) void cancelDeviceLogin();
       })
       .then((fn) => {
         if (cancelled) fn();

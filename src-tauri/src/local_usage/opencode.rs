@@ -78,7 +78,18 @@ pub(super) struct DbCounts {
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(super) struct Observation {
     pub time: i64,
-    signature: String,
+    pub signature: String,
+    #[serde(default)]
+    enriched: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub erased_time: Option<String>,
+}
+
+impl Observation {
+    pub fn redact(&mut self) {
+        self.erased_time = Some(super::history::fingerprint(&self.time));
+        self.time = 0;
+    }
 }
 
 pub(super) struct MessageChange {
@@ -140,15 +151,30 @@ impl Revisions {
         event: UsageEvent,
     ) {
         self.snapshot(groups, &key);
-        *groups
-            .entry(key)
-            .or_insert_with(|| Copies {
+        let group = match groups.entry(key) {
+            std::collections::hash_map::Entry::Vacant(slot) => slot.insert(Copies {
                 event,
                 accounts: HashMap::new(),
-            })
-            .accounts
-            .entry(bucket)
-            .or_default() += 1;
+            }),
+            std::collections::hash_map::Entry::Occupied(slot) => {
+                let old = slot.into_mut();
+                if old.event.history.details.is_none() {
+                    old.event.history.details = event.history.details;
+                } else if let Some(other) = event.history.details {
+                    // Copies may have been opened from different paths. Do
+                    // not guess the original owner of conflicting metadata.
+                    let recorded = old.event.history.details_mut();
+                    if recorded.project != other.project {
+                        recorded.project = None;
+                    }
+                    if recorded.agent != other.agent {
+                        recorded.agent = None;
+                    }
+                }
+                old
+            }
+        };
+        *group.accounts.entry(bucket).or_default() += 1;
     }
 
     pub fn remove(&mut self, groups: &mut HashMap<String, Copies>, key: &str, bucket: &str) {
@@ -176,7 +202,11 @@ impl Revisions {
     ) -> impl Iterator<Item = (Contribution, Contribution)> + '_ {
         self.before.into_iter().filter_map(move |(key, before)| {
             let after = groups.get(&key);
-            if before.as_ref().map(|(bucket, _)| bucket.as_str()) == after.map(Copies::bucket) {
+            if before
+                .as_ref()
+                .map(|(bucket, event)| (bucket.as_str(), &event.history.details))
+                == after.map(|group| (group.bucket(), &group.event.history.details))
+            {
                 return None;
             }
             Some((
@@ -318,6 +348,15 @@ pub(super) fn scan_db_with_evidence(
     } else {
         "NULL"
     };
+    let directory = if session == "session_id"
+        && conn
+            .column_exists(None, "session", "directory")
+            .unwrap_or(false)
+    {
+        "(SELECT s.directory FROM session s WHERE s.id=message.session_id AND typeof(s.directory)='text')"
+    } else {
+        "NULL"
+    };
     let previous_high = high;
     let split = high.saturating_sub(128).max(0);
     let start = state.sweep.clamp(0, split);
@@ -326,9 +365,9 @@ pub(super) fn scan_db_with_evidence(
         .chain(split + 1..=high)
         .collect::<Vec<_>>();
     let Ok(mut stmt) = conn.prepare(&format!(
-        "SELECT id, time_created, data, rowid,{session},{parent} FROM message
+        "SELECT id, time_created, data, rowid,{session},{parent},{directory} FROM message
          WHERE rowid > ?1
-         UNION ALL SELECT id, time_created, data, rowid,{session},{parent} FROM message
+         UNION ALL SELECT id, time_created, data, rowid,{session},{parent},{directory} FROM message
          WHERE rowid<=?1 AND rowid IN (
              SELECT rowid FROM message WHERE id IN (SELECT value FROM json_each(?2))
              UNION SELECT value FROM json_each(?3)
@@ -351,6 +390,7 @@ pub(super) fn scan_db_with_evidence(
                 row.get::<_, i64>(3)?,
                 row.get::<_, Option<String>>(4)?,
                 row.get::<_, Option<String>>(5)?,
+                row.get::<_, Option<String>>(6)?,
             ))
         },
     ) else {
@@ -361,7 +401,7 @@ pub(super) fn scan_db_with_evidence(
     let mut observations = std::collections::HashMap::new();
 
     for row in rows {
-        let Ok((id, time_created, data, rowid, session, parent)) = row else {
+        let Ok((id, time_created, data, rowid, session, parent, directory)) = row else {
             return (out, counts);
         };
         if rowid > high {
@@ -377,6 +417,15 @@ pub(super) fn scan_db_with_evidence(
                 state.booked.insert(observed_id.clone(), booked);
                 restored = true;
             }
+        }
+        if state
+            .observations
+            .get(&observed_id)
+            .and_then(|old| old.erased_time.as_ref())
+            .is_some_and(|proof| proof == &super::history::fingerprint(&time_created))
+        {
+            counts.duplicates += 1;
+            continue;
         }
         let previous = (previous_high > 0 || restored)
             .then(|| state.observations.get(&observed_id))
@@ -450,7 +499,7 @@ pub(super) fn scan_db_with_evidence(
         if let Some(old) = state
             .observations
             .get(&observed_id)
-            .filter(|old| old.signature == identity)
+            .filter(|old| old.enriched && old.signature == identity)
         {
             if previous_high == 0 {
                 observations.insert(observed_id, old.clone());
@@ -466,6 +515,8 @@ pub(super) fn scan_db_with_evidence(
             Observation {
                 time: time_created,
                 signature: identity.clone(),
+                enriched: true,
+                erased_time: None,
             },
         );
         let mut history = super::history::Identity::new(
@@ -477,17 +528,34 @@ pub(super) fn scan_db_with_evidence(
         history.input = value["tokens"]["input"].as_u64();
         history.output = value["tokens"]["output"].as_u64();
         history.cache = value["tokens"]["cache"]["read"].as_u64();
+        let input = history.input;
+        let io_known = input.is_some() && history.output.is_some() && history.cache.is_some();
+        let details = history.details_mut();
+        details.raw_input = input;
+        details.cache_write = value["tokens"]["cache"]["write"].as_u64();
+        details.reasoning = value["tokens"]["reasoning"].as_u64();
+        details.complete = io_known && details.cache_write.is_some() && details.reasoning.is_some();
+        details.project = value["path"]["cwd"]
+            .as_str()
+            .or(directory.as_deref())
+            .and_then(super::dimensions::Project::directory);
+        details.agent = value["agent"]
+            .as_str()
+            .and_then(|name| super::dimensions::role("opencode", name))
+            .or_else(|| {
+                parent
+                    .as_deref()
+                    .filter(|p| !p.is_empty())
+                    .map(|_| "subagent".into())
+            });
         out.push(MessageChange {
             id: observed_id,
             signature: identity,
             previous,
             event: UsageEvent {
                 ts_ms: time_created,
-                model: value
-                    .get("modelID")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("unknown")
-                    .to_string(),
+                model: super::history::safe_model(value["modelID"].as_str().unwrap_or("unknown"))
+                    .to_owned(),
                 tokens,
                 // 缓存命中率只统计 Kimi wire 与 ZCode 通道；本通道（OpenCode）不参与：恒 0/0
                 cache_read: 0,

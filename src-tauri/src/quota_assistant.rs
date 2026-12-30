@@ -4,6 +4,8 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 pub mod notifications;
+#[cfg(test)]
+mod resident_tests;
 
 const RETENTION: i64 = 90 * 86400;
 const MAX_SUMMARIES: usize = 600;
@@ -339,8 +341,9 @@ impl Window {
         self.summary.last_used = sample.used;
         self.summary.samples += 1;
         self.last = sample;
-        self.recent.push_back(sample);
-        if self.recent.len() > 128 {
+        // Evict before appending so a full deque never grows just to discard
+        // the extra slot. The current sample is always inside its own lookback.
+        if self.recent.len() >= 128 {
             self.recent.pop_front();
         }
         while self
@@ -350,6 +353,7 @@ impl Window {
         {
             self.recent.pop_front();
         }
+        self.recent.push_back(sample);
     }
 
     fn estimate(&self, now: i64, freshness: i64) -> Option<Estimate> {

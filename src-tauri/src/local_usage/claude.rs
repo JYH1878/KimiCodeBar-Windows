@@ -40,6 +40,9 @@ struct ClaudeMsg {
     request: Option<String>,
     session: Option<String>,
     agent: Option<String>,
+    role: Option<String>,
+    project: Option<super::dimensions::Project>,
+    known: [bool; 4],
     ts_ms: i64,
     model: String,
     parts: [u64; 4],
@@ -116,6 +119,19 @@ fn parse_line_classified(line: &str) -> Parsed<ClaudeMsg> {
             .as_str()
             .filter(|id| !id.is_empty())
             .map(str::to_owned),
+        project: value["cwd"]
+            .as_str()
+            .and_then(super::dimensions::Project::directory),
+        role: value["isSidechain"]
+            .as_bool()
+            .map(|child| if child { "subagent" } else { "main" }.to_owned()),
+        known: [
+            "input_tokens",
+            "output_tokens",
+            "cache_read_input_tokens",
+            "cache_creation_input_tokens",
+        ]
+        .map(|field| message["usage"][field].is_u64()),
         parts: [
             usage.input_tokens,
             usage.output_tokens,
@@ -153,6 +169,47 @@ pub(super) struct ClaudeIdEntry {
 }
 
 impl ClaudeIdEntry {
+    /// The effective key may stand for both the anonymous fragment and
+    /// a unique request. Keep only their membership after erasure so later
+    /// fragments cannot unmerge a removed call into a new named row.
+    pub fn redact(&mut self, message: &str, removed: &std::collections::HashSet<String>) -> bool {
+        let anonymous = removed.contains(&super::history::fingerprint(&(message, None::<&str>)));
+        let single = self.named.len() == 1;
+        let mut changed = false;
+        let mut covered_fragment = false;
+        for (key, snapshot) in &mut self.named {
+            if (single && anonymous)
+                || removed.contains(&super::history::fingerprint(&(message, Some(key))))
+            {
+                if let Some(fragment) = &self.anonymous {
+                    covered_fragment |= snapshot
+                        .parts
+                        .iter()
+                        .zip(fragment.parts)
+                        .all(|(known, part)| *known >= part);
+                }
+                snapshot.redact();
+                changed = true;
+            }
+        }
+        if anonymous || covered_fragment {
+            if let Some(snapshot) = &mut self.anonymous {
+                snapshot.redact();
+                changed = true;
+            }
+        }
+        if changed {
+            self.seen_ms = self
+                .anonymous
+                .iter()
+                .chain(self.named.values())
+                .map(|s| s.representative.ts_ms)
+                .max()
+                .unwrap_or_default();
+        }
+        changed
+    }
+
     pub fn evidence(&self) -> String {
         let mut safe = self.clone();
         for snapshot in safe.anonymous.iter_mut().chain(safe.named.values_mut()) {
@@ -165,22 +222,58 @@ impl ClaudeIdEntry {
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct Snapshot {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    erased: bool,
     parts: [u64; 4],
+    #[serde(default)]
+    known: [bool; 4],
     representative: UsageEvent,
     bucket: String,
 }
 
 impl Snapshot {
+    fn redact(&mut self) {
+        self.erased = true;
+        self.parts = [0; 4];
+        self.known = [false; 4];
+        self.bucket.clear();
+        self.representative = UsageEvent {
+            ts_ms: 0,
+            model: String::new(),
+            tokens: 0,
+            input_total: 0,
+            cache_read: 0,
+            history: Default::default(),
+        };
+    }
+
     fn merge(&mut self, incoming: Self) {
+        if self.erased || incoming.erased {
+            self.redact();
+            return;
+        }
+        for (known, observed) in self.known.iter_mut().zip(incoming.known) {
+            *known |= observed;
+        }
         for (part, incoming) in self.parts.iter_mut().zip(incoming.parts) {
             *part = (*part).max(incoming);
         }
         let rank = |event: &UsageEvent| (event.tokens, std::cmp::Reverse(event.ts_ms));
+        let mut incoming = incoming;
         if rank(&incoming.representative) > rank(&self.representative)
             || (rank(&incoming.representative) == rank(&self.representative)
                 && incoming.representative.model < self.representative.model)
         {
-            self.representative = incoming.representative;
+            std::mem::swap(&mut self.representative, &mut incoming.representative);
+        }
+        if let Some(other) = incoming.representative.history.details {
+            let details = self.representative.history.details_mut();
+            if details.project.is_none() {
+                details.project = other.project;
+            }
+            if details.agent.is_none() {
+                details.agent = other.agent;
+            }
         }
     }
 
@@ -189,13 +282,19 @@ impl Snapshot {
         (tokens > 0).then(|| {
             let mut event = self.representative.clone();
             event.tokens = tokens;
-            event.history.input = Some(
-                self.parts[0]
-                    .saturating_add(self.parts[2])
-                    .saturating_add(self.parts[3]),
-            );
-            event.history.output = Some(self.parts[1]);
-            event.history.cache = Some(self.parts[2]);
+            // The old evidence stored zeros for absent fragments. Only a
+            // positive component or a presence bit proves a measurement.
+            let part = |i: usize| (self.known[i] || self.parts[i] > 0).then_some(self.parts[i]);
+            event.history.input = part(0)
+                .zip(part(2))
+                .zip(part(3))
+                .map(|((input, read), write)| input.saturating_add(read).saturating_add(write));
+            event.history.output = part(1);
+            event.history.cache = part(2);
+            let details = event.history.details_mut();
+            details.raw_input = part(0);
+            details.cache_write = part(3);
+            details.complete = (0..4).all(|i| part(i).is_some());
             (self.bucket.clone(), event)
         })
     }
@@ -211,11 +310,20 @@ impl ClaudeIdEntry {
             history.set_parent(Some(session));
             history.session = Some(super::history::fingerprint(&(session, agent)));
         }
+        let details = history.details_mut();
+        details.project = msg.project;
+        details.agent = msg
+            .agent
+            .as_deref()
+            .and_then(|id| super::dimensions::agent_id("claude", id))
+            .or(msg.role);
         let snapshot = Snapshot {
+            erased: false,
+            known: msg.known,
             parts: msg.parts,
             representative: UsageEvent {
                 ts_ms: msg.ts_ms,
-                model: msg.model,
+                model: super::history::safe_model(&msg.model).to_owned(),
                 tokens: msg.parts.into_iter().fold(0u64, u64::saturating_add),
                 cache_read: 0,
                 input_total: 0,
@@ -289,7 +397,7 @@ pub(super) struct Revision {
 /// Keep anonymous observations and explicit requests separately. A later
 /// request can undo the provisional merge without losing either observation.
 pub(super) fn settle_new_lines_counted(
-    lines: &[String],
+    lines: impl IntoIterator<Item = impl AsRef<str>>,
     ids: &mut HashMap<String, ClaudeIdEntry>,
     bucket: &str,
     restore: impl Fn(&str) -> Option<ClaudeIdEntry>,
@@ -297,7 +405,7 @@ pub(super) fn settle_new_lines_counted(
     let mut counts = HarnessCounts::default();
     let mut previous = HashMap::new();
     for line in lines {
-        match parse_line_classified(line) {
+        match parse_line_classified(line.as_ref()) {
             Parsed::Usage(msg) => {
                 counts.lines.usage += 1;
                 let id = super::history::fingerprint(&msg.id);

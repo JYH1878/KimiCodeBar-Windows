@@ -11,11 +11,17 @@
 //! 去重只认来源 / 文件 / 事件身份，**从不按行内容哈希**：同一行内容出现两次是两条
 //! 各自发生的记录，照常各计一次（regression_tests 的 identical_* 样本钉住这一条）。
 
+use std::borrow::Cow;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 use super::state::{FileCursor, FileIdent, LogKind};
+
+#[cfg(test)]
+mod replay_tests;
+#[cfg(test)]
+mod window_tests;
 
 /// 锚点长度：续读前回读偏移之前这么多字节
 pub(super) const ANCHOR_BYTES: u64 = 4096;
@@ -115,7 +121,8 @@ fn read_range(file: &mut File, start: u64, end: u64) -> std::io::Result<Vec<u8>>
     }
     file.seek(SeekFrom::Start(start))?;
     let want = (end - start).min(MAX_READ_BYTES);
-    let mut buf = Vec::with_capacity(want.min(1 << 20) as usize);
+    // Reserve at most one input window, never the untrusted file length.
+    let mut buf = Vec::with_capacity(want.min(WIRE_WINDOW) as usize);
     file.take(want).read_to_end(&mut buf)?;
     Ok(buf)
 }
@@ -182,13 +189,23 @@ fn ident_consistent(prior: FileIdent, now: &mut FileIdent, file: &mut File, len:
 /// 一次续读的结果
 pub(super) struct TailRead {
     pub from_start: bool,
-    /// 新增的完整行（空行已滤）
-    pub lines: Vec<String>,
-    pub line_prefixes: Vec<u64>,
+    // Keep the input once. The ranges exclude CRLF, whereas hashes cover
+    // every original byte, including empty lines and invalid UTF-8.
+    bytes: Vec<u8>,
+    records: Vec<(std::ops::Range<usize>, u64)>,
     /// 新游标（身份 / 前缀哈希 / 锚点齐全，下次续读据此验证）
     pub cursor: FileCursor,
     /// 文件尾部残行字节数（> 0 = 有写入中的残行，未消费，留待下轮）
     pub partial_tail: u64,
+}
+
+impl TailRead {
+    pub fn lines(&self) -> impl Iterator<Item = (Cow<'_, str>, u64)> {
+        self.records.iter().filter_map(|(range, hash)| {
+            let line = String::from_utf8_lossy(&self.bytes[range.clone()]);
+            (!line.trim().is_empty()).then_some((line, *hash))
+        })
+    }
 }
 
 /// 打开 `path`，按「身份 + 锚点 + 前缀」判定续读起点，读出新增完整行。
@@ -200,8 +217,23 @@ pub(super) fn tail_file(
     kind: LogKind,
     prior: Option<&FileCursor>,
 ) -> Option<TailRead> {
+    let (_, len, ident, data) = open_tail(path, kind, prior, MAX_READ_BYTES)?;
+    Some(assemble(kind, len, ident, data))
+}
+
+/// The anchor and identity decision is identical for one-shot and windowed
+/// consumers. Only the amount read ahead with the anchor differs.
+fn open_tail(
+    path: &Path,
+    kind: LogKind,
+    prior: Option<&FileCursor>,
+    ahead: u64,
+) -> Option<(File, u64, FileIdent, Segments)> {
     let mut file = File::open(path).ok()?;
     let len = file.metadata().ok()?.len();
+    let read = |file: &mut File, start: u64| {
+        read_range(file, start, len.min(start.saturating_add(ahead))).ok()
+    };
     let mut ident = ident_of(&file);
     // 可验证的游标按格式认领；旧形态（裸偏移）游标没有格式信息，按路径直接沿用
     let prior = prior
@@ -209,11 +241,11 @@ pub(super) fn tail_file(
         .filter(|cursor| cursor.kind == kind || !cursor.is_verifiable());
 
     let from_start = |file: &mut File| -> Option<Segments> {
-        let buf = read_range(file, 0, len).ok()?;
+        let buf = read(file, 0)?;
         Some(Segments {
             start: 0,
             base_hash: FNV_OFFSET,
-            before: Vec::new(),
+            before: Anchor::Leading(0),
             buf,
             head: None,
         })
@@ -223,13 +255,14 @@ pub(super) fn tail_file(
         None => from_start(&mut file)?,
         Some(cursor) => {
             // 旧形态游标（无内容哈希）：信任偏移，回读前缀补全
-            let (resume, mut window) = if !cursor.is_verifiable() {
+            let (resume, window) = if !cursor.is_verifiable() {
                 (Resume::Continue, Vec::new())
             } else {
                 // 可验证的游标：回读「锚点区 + 新增字节」，核对锚点与身份
                 let anchor_len = ANCHOR_BYTES.min(cursor.offset);
-                let whole = read_range(&mut file, cursor.offset - anchor_len, len).ok()?;
-                let anchor_same = fnv_of(&whole[..anchor_len as usize]) == cursor.anchor;
+                let whole = read(&mut file, cursor.offset - anchor_len)?;
+                // A concurrent truncate may shorten the read after metadata().
+                let anchor_same = fnv_of(whole.get(..anchor_len as usize)?) == cursor.anchor;
                 let ident_same = ident_consistent(cursor.ident, &mut ident, &mut file, len);
                 (
                     resume_decision(cursor.offset, len, ident_same, anchor_same),
@@ -241,23 +274,23 @@ pub(super) fn tail_file(
                 Resume::Continue => {
                     if !cursor.is_verifiable() {
                         let prefix = read_range(&mut file, 0, cursor.offset).ok()?;
-                        let buf = read_range(&mut file, cursor.offset, len).ok()?;
+                        let buf = read(&mut file, cursor.offset)?;
                         Segments {
                             start: cursor.offset,
                             base_hash: fnv_of(&prefix),
-                            before: prefix[anchor_start(cursor.offset, prefix.len())..].to_vec(),
+                            before: Anchor::from_prefix(&prefix),
                             buf,
                             head: head_of_slice(&prefix),
                         }
                     } else {
-                        // window = 锚点区 + 新增字节：锚点区留在 before（不含新增字节）
+                        // Keep the verified anchor in place. Splitting off a
+                        // large append would retain two buffers of its size.
                         let anchor_len = ANCHOR_BYTES.min(cursor.offset) as usize;
-                        let buf = window.split_off(anchor_len);
                         Segments {
                             start: cursor.offset,
                             base_hash: cursor.prefix_hash,
-                            before: window,
-                            buf,
+                            before: Anchor::Leading(anchor_len),
+                            buf: window,
                             head: cursor.ident.head.zip(cursor.ident.head_len),
                         }
                     }
@@ -268,11 +301,11 @@ pub(super) fn tail_file(
                     if fnv_of(&prefix) != cursor.prefix_hash {
                         from_start(&mut file)?
                     } else {
-                        let buf = read_range(&mut file, cursor.offset, len).ok()?;
+                        let buf = read(&mut file, cursor.offset)?;
                         Segments {
                             start: cursor.offset,
                             base_hash: cursor.prefix_hash,
-                            before: prefix[anchor_start(cursor.offset, prefix.len())..].to_vec(),
+                            before: Anchor::from_prefix(&prefix),
                             buf,
                             head: head_of_slice(&prefix),
                         }
@@ -281,7 +314,80 @@ pub(super) fn tail_file(
             }
         }
     };
-    Some(assemble(kind, len, ident, segments))
+    Some((file, len, ident, segments))
+}
+
+const WIRE_WINDOW: u64 = 8 * 1024 * 1024;
+
+/// The caller accumulates a file-local result and discards it if any read
+/// fails. Never publish a partial cursor or commit a window on its own.
+pub(super) fn wire_windows(
+    path: &Path,
+    prior: Option<&FileCursor>,
+    mut visit: impl FnMut(&TailRead),
+) -> Option<(FileCursor, u64)> {
+    let (mut file, len, ident, mut data) = open_tail(path, LogKind::Kimi, prior, WIRE_WINDOW)?;
+    let mut leading = match data.before {
+        Anchor::Leading(n) => n,
+        Anchor::Separate(_) => 0,
+    };
+    let start = data.start - leading as u64;
+    let mut at = start + data.buf.len() as u64;
+    let end = len.min(start.saturating_add(MAX_READ_BYTES));
+    // A concurrent truncate is not a valid snapshot. Let the caller
+    // discard this file's local batch and retry with its previous cursor.
+    if at < end && data.buf.len() < WIRE_WINDOW as usize {
+        return None;
+    }
+    // Weak identity verification may have read the file header separately.
+    if at < end {
+        file.seek(SeekFrom::Start(at)).ok()?;
+    }
+    let overlap = ANCHOR_BYTES as usize;
+    let mut search = leading + overlap - 1;
+    loop {
+        // An intermediate window must consume at least an anchor's worth
+        // of bytes. A longer single record grows the buffer until complete.
+        if at == end || data.buf.get(search..).is_some_and(|s| s.contains(&b'\n')) {
+            let offset = data.start;
+            let batch = assemble(LogKind::Kimi, len, ident, data);
+            visit(&batch);
+            let cursor = batch.cursor;
+            if at == end {
+                return Some((cursor, batch.partial_tail));
+            }
+            let keep = leading + (cursor.offset - offset) as usize - overlap;
+            let mut buf = batch.bytes;
+            buf.copy_within(keep.., 0);
+            buf.truncate(buf.len() - keep);
+            leading = overlap;
+            data = Segments {
+                start: cursor.offset,
+                base_hash: cursor.prefix_hash,
+                before: Anchor::Leading(leading),
+                head: cursor.ident.head.zip(cursor.ident.head_len),
+                buf,
+            };
+        }
+        let old = data.buf.len();
+        search = old.max(leading + overlap - 1);
+        let want = (end - at).min(WIRE_WINDOW) as usize;
+        data.buf.resize(old + want, 0);
+        file.read_exact(&mut data.buf[old..]).ok()?;
+        at += want as u64;
+    }
+}
+
+enum Anchor {
+    Leading(usize),
+    Separate(Vec<u8>),
+}
+
+impl Anchor {
+    fn from_prefix(prefix: &[u8]) -> Self {
+        let start = prefix.len().saturating_sub(ANCHOR_BYTES as usize);
+        Self::Separate(prefix[start..].to_vec())
+    }
 }
 
 /// 一轮读取拿到的字节段
@@ -291,8 +397,8 @@ struct Segments {
     /// 已计入前缀 [0, start) 的哈希（续读时作种子；从头读时是 FNV 初始值）
     base_hash: u64,
     /// 起点之前在手的字节（算新锚点用；从头读时为空）
-    before: Vec<u8>,
-    /// [start, len) 的全部字节（含残尾）
+    before: Anchor,
+    /// 原始读取窗口（可含前置锚点，含残尾）
     buf: Vec<u8>,
     /// 续读时沿用的文件头指纹（本轮读过整个前缀时现算，否则取旧游标的）
     head: Option<(u64, u32)>,
@@ -314,25 +420,29 @@ fn assemble(kind: LogKind, len: u64, mut ident: FileIdent, segments: Segments) -
         buf,
         head,
     } = segments;
+    let (before, offset) = match &before {
+        Anchor::Leading(n) => (&buf[..*n], *n),
+        Anchor::Separate(bytes) => (bytes.as_slice(), 0),
+    };
+    let appended = &buf[offset..];
     // 只消费到最后一个换行：残尾（写入中途的行）下次再读
-    let consumed_len = buf
+    let consumed_len = appended
         .iter()
         .rposition(|byte| *byte == b'\n')
         .map_or(0, |pos| pos + 1);
-    let mut lines = Vec::new();
-    let mut line_prefixes = Vec::new();
+    let mut records = Vec::new();
+    let mut position = offset;
     let mut prefix = base_hash;
-    for raw in buf[..consumed_len].split_inclusive(|&b| b == b'\n') {
+    let consumed = &appended[..consumed_len];
+    for raw in consumed.split_inclusive(|&b| b == b'\n') {
         prefix = fnv_bytes(prefix, raw);
-        let line = String::from_utf8_lossy(raw);
-        let line = line.strip_suffix('\n').unwrap_or(&line);
-        let line = line.strip_suffix('\r').unwrap_or(line);
-        if !line.trim().is_empty() {
-            lines.push(line.to_owned());
-            line_prefixes.push(prefix);
+        let line = &raw[..raw.len() - 1];
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if !line.iter().all(u8::is_ascii_whitespace) {
+            records.push((position..position + line.len(), prefix));
         }
+        position += raw.len();
     }
-    let consumed = &buf[..consumed_len];
     let new_offset = start + consumed_len as u64;
 
     // 文件头指纹只覆盖「已计入前缀的开头」（至多 HEAD_BYTES 字节）——日志只追加，
@@ -353,18 +463,13 @@ fn assemble(kind: LogKind, len: u64, mut ident: FileIdent, segments: Segments) -
             offset: new_offset,
             ident,
             prefix_hash: prefix,
-            anchor: anchor_of(&before, consumed, new_offset),
+            anchor: anchor_of(before, consumed, new_offset),
             kind,
         },
         partial_tail: len - new_offset,
-        lines,
-        line_prefixes,
+        bytes: buf,
+        records,
     }
-}
-
-/// `before` 切片的起点：前缀缓冲区末尾至多 ANCHOR_BYTES 字节
-fn anchor_start(offset: u64, prefix_len: usize) -> usize {
-    prefix_len.saturating_sub(ANCHOR_BYTES.min(offset) as usize)
 }
 
 /// 既有测试兼容入口（测试专用）：从 offset 续读（等价信任偏移的旧形态游标）
@@ -375,7 +480,10 @@ pub(super) fn read_new_lines(path: &Path, offset: u64) -> std::io::Result<(Vec<S
         ..FileCursor::legacy(offset)
     };
     match tail_file(path, LogKind::Kimi, Some(&prior)) {
-        Some(tail) => Ok((tail.lines, tail.cursor.offset)),
+        Some(tail) => Ok((
+            tail.lines().map(|(line, _)| line.into_owned()).collect(),
+            tail.cursor.offset,
+        )),
         // 与旧实现同款错误语义：打不开 / 元数据读不到 → 原样抛 IO 错误
         None => Err(std::io::Error::other(format!(
             "无法读取 {}",

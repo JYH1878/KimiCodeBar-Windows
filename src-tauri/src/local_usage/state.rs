@@ -20,6 +20,14 @@ use serde::{Deserialize, Deserializer, Serialize};
 use super::lines::{KindCounts, LineCounts};
 use super::UsageAggregator;
 
+#[cfg(test)]
+mod compact_tests;
+#[cfg(test)]
+mod compatibility_tests;
+#[cfg(test)]
+mod equivalence_tests;
+mod validate;
+
 /// scan-state.json 的格式版本：归属/聚合规则发生变化即 +1，load_state 发现不一致
 /// 整体丢弃全量重扫（老用户的历史消耗按新规则重新归属）。
 /// 1 = 分账号 buckets 时代（无 version 字段的隐式版本）；2 = 新增 GLM 归属路由；
@@ -49,7 +57,10 @@ use super::UsageAggregator;
 /// v13 rebooks ZCode rows when identity metadata arrives after their usage.
 /// v14 tracks stable ZCode row IDs and preserves account history on revisions.
 /// 16 imports surviving source records into the independent history database.
-pub(super) const STATE_VERSION: u32 = 19;
+/// 20 replays surviving logs once to populate verified statistics fields.
+/// The independent SQLite ledger, original account ownership and erasure
+/// markers remain authoritative, including for logs no longer on disk.
+pub(super) const STATE_VERSION: u32 = 20;
 
 /// 日志格式（文件游标所属的解析通道）。内容认领（见 tail.rs / local_usage.rs 的
 /// adopt_cursors）只在同格式之间进行：Kimi wire 与 Codex rollout 头部相同也不互认
@@ -194,6 +205,12 @@ impl<'de> Deserialize<'de> for FileCursor {
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub(super) struct CodexTotals {
     #[serde(default)]
+    pub project: Option<super::dimensions::Project>,
+    #[serde(default)]
+    pub agent: Option<String>,
+    #[serde(default)]
+    pub cached_input: Option<u64>,
+    #[serde(default)]
     pub input: u64,
     #[serde(default)]
     pub session: Option<String>,
@@ -275,7 +292,6 @@ pub(super) struct ScanState {
     pub origins: HashMap<String, String>,
     /// 分桶累计聚合：键 = 账号 id，未归属桶键为 UNASSIGNED_BUCKET
     /// （增量读取下全时间统计的来源；旧版机器级 totals 合计见 load_state 的迁移）
-    #[serde(default)]
     pub buckets: HashMap<String, UsageAggregator>,
     /// Claude message.id → 已计入（跨文件全局去重：resume 会话文件会复制旧消息）
     #[serde(default)]
@@ -320,19 +336,56 @@ pub(super) fn fresh_state() -> ScanState {
 /// 整体丢弃：返回空状态即「清空聚合 + 全部文件偏移归零」，本次扫描全量重读重建分桶
 /// （拍板：旧合计不做任何保留；版本不一致 = 归属规则已变，历史按新规则重新归属）
 pub(super) fn load_state(path: &Path) -> ScanState {
-    let text = match std::fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(_) => return fresh_state(),
-    };
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
-        return fresh_state();
-    };
-    if value.get("buckets").is_none() {
-        return fresh_state();
+    read_state(path).unwrap_or_else(fresh_state)
+}
+
+/// Only a successfully decoded state can be reused across the extra-root
+/// discovery phase. A transient failure still gets the normal main read.
+pub(super) fn read_state(path: &Path) -> Option<ScanState> {
+    let text = std::fs::read_to_string(path).ok()?;
+    // Type-directed decoding skips unknown values. Check every token first
+    // so malformed unicode, excessive nesting or overflow still invalidate
+    // the entire checkpoint, including small files.
+    if !validate::object(&text) {
+        return None;
     }
-    match serde_json::from_value::<ScanState>(value) {
-        Ok(state) if state.version == STATE_VERSION => state,
-        _ => fresh_state(),
+    let state = match serde_json::from_str::<ScanState>(&text) {
+        Ok(state) => state,
+        Err(_) => collapsed_state(text)?,
+    };
+    (state.version == STATE_VERSION).then_some(state)
+}
+
+// A prior writer could repeat a field, even after an ill-typed earlier
+// value. Collapse duplicates in memory with the original last-wins parser,
+// then reuse the same typed decoder. No second disk read or checkpoint edit.
+#[cold]
+fn collapsed_state(text: String) -> Option<ScanState> {
+    let object = serde_json::from_str::<serde_json::Value>(&text).ok()?;
+    object.get("buckets")?;
+    let mut bytes = text.into_bytes();
+    bytes.clear();
+    serde_json::to_writer(&mut bytes, &object).ok()?;
+    drop(object);
+    serde_json::from_str(std::str::from_utf8(&bytes).ok()?).ok()
+}
+
+/// Preserve the readable `"version": 20` header of the existing checkpoints.
+/// The first member is ScanState::version. Stream all other values compactly.
+struct CheckpointFormat {
+    first: bool,
+}
+
+impl serde_json::ser::Formatter for CheckpointFormat {
+    fn begin_object_value<W: ?Sized + std::io::Write>(
+        &mut self,
+        writer: &mut W,
+    ) -> std::io::Result<()> {
+        writer.write_all(if std::mem::take(&mut self.first) {
+            b": "
+        } else {
+            b":"
+        })
     }
 }
 
@@ -340,7 +393,14 @@ pub(super) fn load_state(path: &Path) -> ScanState {
 pub(super) fn save_state(path: &Path, state: &ScanState) -> Result<(), String> {
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(dir).map_err(|e| format!("创建配置目录失败: {e}"))?;
-    let json = serde_json::to_string_pretty(state).map_err(|e| format!("序列化失败: {e}"))?;
+    // 每轮仍需推进时间覆盖。省去游标表的缩进和换行，保留完整 v20 检查点。
+    let mut json = Vec::with_capacity(128);
+    state
+        .serialize(&mut serde_json::Serializer::with_formatter(
+            &mut json,
+            CheckpointFormat { first: true },
+        ))
+        .map_err(|e| format!("序列化失败: {e}"))?;
     let tmp_path = dir.join("scan-state.json.tmp");
     std::fs::write(&tmp_path, json).map_err(|e| format!("写入临时文件失败: {e}"))?;
     std::fs::rename(&tmp_path, path).map_err(|e| format!("重命名临时文件失败: {e}"))

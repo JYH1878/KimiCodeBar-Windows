@@ -55,9 +55,12 @@ pub(super) fn match_projections(
         {
             return 0;
         }
-        if row.entry.input == mirror.entry.input && row.entry.tokens == mirror.entry.tokens {
+        if row.entry.same_amounts(mirror.entry) {
             2
-        } else if row.entry.time.abs_diff(mirror.entry.time) <= 100 {
+        } else if row.entry.retired.is_none()
+            && mirror.entry.retired.is_none()
+            && row.entry.time.abs_diff(mirror.entry.time) <= 100
+        {
             1
         } else {
             0

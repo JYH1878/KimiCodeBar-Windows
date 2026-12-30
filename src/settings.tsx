@@ -1,17 +1,17 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { getVersion } from "@tauri-apps/api/app";
-import { convertFileSrc } from "@tauri-apps/api/core";
+import { useBackground } from "./background";
 import { useTranslation } from "react-i18next";
 import "./styles.css";
 import i18n, { resolveLang } from "./i18n";
 import { applyTheme, useTheme } from "./theme";
 import type { Account, AppSettings, GeneralSettings, ThemeMode, UpdateInfo } from "./types";
 import {
-  BACKGROUND_PRESETS,
   checkUpdate,
   exportDiagnostics,
   exportUsageReport,
+  getInitialSettings,
   getSettings,
   isTauri,
   listAccounts,
@@ -24,6 +24,7 @@ import {
 import { AccountsCard } from "./components/AccountsCard";
 import { BackgroundRow } from "./components/BackgroundRow";
 import { DataHealthCard } from "./components/DataHealthCard";
+import { StatisticsButton } from "./components/StatisticsButton";
 import { HotkeyInput } from "./components/HotkeyInput";
 import { QuotaSettings, defaultQuotaPreferences } from "./components/QuotaSettings";
 
@@ -68,8 +69,8 @@ function SettingsApp() {
   const { t } = useTranslation();
   // 主题：读设置 + 跟随 settings-changed + system 模式跟随系统明暗
   useTheme();
-  // settings = 最近一次从后端读到/保存成功的设置
-  const [settings, setSettings] = useState<AppSettings | null>(null);
+  // The editable form and background own their fields after initialization.
+  const [loaded, setLoaded] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   // 通用设置表单
   const [form, setForm] = useState<GeneralForm>({
@@ -137,45 +138,31 @@ function SettingsApp() {
   // 面板「+」定位信号：收到 settings-navigate("account-add") 时递增，账号卡滚动聚焦添加表单
   const [addFocusTick, setAddFocusTick] = useState(0);
   const [zcodeFocusTick, setZcodeFocusTick] = useState(0);
-  // 预设背景 id（纯 CSS 渐变 class）；null = 未选预设
-  const [bgPreset, setBgPreset] = useState<string | null>(null);
-  // 自定义背景图（kimibg:// 协议 URL）；null = 无图
-  const [bgImage, setBgImage] = useState<string | null>(null);
-  // 当前已加载背景（预设 + 文件名）：settings-changed 时按它判断要不要换（防每次保存都重拉图片）
-  const bgRef = useRef<{ preset: string | null; image: string | null }>({ preset: null, image: null });
-
-  /** 按设置同步背景（与面板 panel.tsx 同一套逻辑）：预设白名单校验 + 自定义图协议 URL 加版本 query */
-  const syncBackground = useCallback((preset: string | null | undefined, filename: string | null | undefined) => {
-    const p = preset && BACKGROUND_PRESETS.includes(preset) ? preset : null;
-    const name = filename ?? null;
-    if (p === bgRef.current.preset && name === bgRef.current.image) return;
-    bgRef.current = { preset: p, image: name };
-    setBgPreset(p);
-    if (name === null || !isTauri) {
-      setBgImage(null);
-      return;
-    }
-    // 同格式换图文件名不变，靠版本 query 让 webview 重新拉取（协议侧已 no-store）
-    setBgImage(`${convertFileSrc("bg", "kimibg")}?v=${Date.now()}`);
-  }, []);
-
-  /** 背景图上传/清除后重拉设置：保持 settings 状态新鲜，保存通用设置时原样透传不丢字段 */
+  const { bgPreset, bgImage, imageSet, syncBackground } = useBackground();
+  const backgroundReads = useRef({ revision: 0 });
+  // Keep the existing fallback for a missed event. A later broadcast or
+  // newer read must still win over a late reply.
   const reloadSettings = useCallback(async () => {
+    const reads = backgroundReads.current;
+    const revision = ++reads.revision;
     try {
-      setSettings(await getSettings());
+      const s = await getSettings();
+      if (revision === reads.revision) syncBackground(s);
     } catch {
       // 拉取失败不打断设置页，下次操作时再试
     }
-  }, []);
+  }, [syncBackground]);
 
   // 设置窗为持久隐藏复用：组件挂载时重新拉取设置
   useEffect(() => {
     let alive = true;
+    const reads = backgroundReads.current;
+    const initialRevision = reads.revision;
     (async () => {
       try {
-        const [s, accountList] = await Promise.all([getSettings(), listAccounts()]);
+        const [s, accountList] = await Promise.all([getInitialSettings(), listAccounts()]);
         if (!alive) return;
-        setSettings(s);
+        setLoaded(true);
         setAccounts(accountList);
         const widget = widgetPreferences.current ?? {
           dock: s.widget_auto_dock ?? true, top: s.widget_always_on_top ?? true,
@@ -206,7 +193,7 @@ function SettingsApp() {
         // 应用持久化的语言（初始渲染用的是系统语言兜底）
         void i18n.changeLanguage(resolveLang(s.language));
         // 背景（预设/图片）与面板同步应用
-        syncBackground(s.background_preset, s.background_image);
+        if (initialRevision === reads.revision) syncBackground(s);
         // 首装还没有任何账号：账号卡自动展开，引导先添加
         if (accountList.length === 0) setAccountsOpen(true);
       } catch (e) {
@@ -216,7 +203,8 @@ function SettingsApp() {
     // 跟随后端 save_settings 广播的设置变更即时切换语言与背景
     const unlistenSettings = onSettingsChanged((s) => {
       void i18n.changeLanguage(resolveLang(s.language));
-      syncBackground(s.background_preset, s.background_image);
+      reads.revision++;
+      syncBackground(s);
       const previous = widgetPreferences.current;
       const dock = s.widget_auto_dock ?? true;
       const top = s.widget_always_on_top ?? true;
@@ -246,6 +234,7 @@ function SettingsApp() {
     });
     return () => {
       alive = false;
+      reads.revision++;
       unlistenSettings();
       unlistenNavigate();
     };
@@ -304,7 +293,7 @@ function SettingsApp() {
 
   /** 保存通用设置：数字项解析后钳制（间隔 1–60 分钟，阈值 1–99，DeepSeek 阈值 0–100000 元） */
   const saveGeneral = async () => {
-    if (settings === null) return;
+    if (!loaded) return;
     const refreshMin = Math.min(60, Math.max(1, Math.floor(Number(form.refreshMin)) || 5));
     const threshold = Math.min(99, Math.max(1, Math.floor(Number(form.threshold)) || 20));
     const deepseekThreshold = Math.min(100000, Math.max(0, Number(form.deepseekThreshold) || 5));
@@ -343,7 +332,6 @@ function SettingsApp() {
     setGeneralError(null);
     try {
       await saveSettings(next);
-      setSettings(current => current && { ...current, ...next });
       // 回显钳制后的实际值（额外目录回显归一后的列表）
       setForm((f) => ({
         ...f,
@@ -427,7 +415,7 @@ function SettingsApp() {
     : `settings${bgPreset !== null || bgImage !== null ? " has-bg" : ""}${bgPreset !== null ? ` bg-${bgPreset}` : ""}`;
 
   // 首屏加载中
-  if (settings === null && loadError === null) {
+  if (!loaded && loadError === null) {
     return (
       <div className={`${settingsCls} loading-center`} style={bgStyle}>
         <div className="spinner" />
@@ -437,7 +425,7 @@ function SettingsApp() {
   }
 
   // 设置加载失败（理论上不应发生）：只显示错误
-  if (settings === null) {
+  if (!loaded) {
     return (
       <div className={`${settingsCls} loading-center`} style={bgStyle}>
         <p className="hint-err">{loadError}</p>
@@ -452,12 +440,17 @@ function SettingsApp() {
 
   return (
     <div className={settingsCls} style={bgStyle}>
-      <h1 className="settings-title">{t("settings.title")}</h1>
+      <div className="settings-heading">
+        <h1 className="settings-title">{t("settings.title")}</h1>
+        <StatisticsButton />
+      </div>
 
       {/* A. 账号管理卡：账号列表（改名/排序/二次确认删除）+ 添加表单 + 按账号的凭证配置区
              （登录方式 / API Key / OAuth / 网页 token 全部在本卡内按账号配置） */}
       <AccountsCard
         open={accountsOpen}
+        initialAccounts={accounts}
+        onAccountsChanged={setAccounts}
         onToggle={() => setAccountsOpen((v) => !v)}
         addFocusTick={addFocusTick}
         zcodeFocusTick={zcodeFocusTick}
@@ -607,8 +600,9 @@ function SettingsApp() {
             </div>
             <p className="hint-muted">{t("settings.general.extraScanDirsHint")}</p>
             <BackgroundRow
-              preset={settings.background_preset ?? null}
-              imageSet={settings.background_image != null}
+              preset={bgPreset}
+              imageSet={imageSet}
+              imageUrl={bgImage}
               onChanged={() => void reloadSettings()}
             />
             <QuotaSettings value={form.quotaAssistant} accounts={accounts} legacy={form.lowWarn}

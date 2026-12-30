@@ -5,8 +5,8 @@ import "./widget.css";
 import i18n, { resolveLang } from "./i18n";
 import { useTheme } from "./theme";
 import type { AppSettings, WidgetState } from "./types";
-import { WidgetVisuals, widgetBalanceTitle, widgetBalanceTone, widgetCnyAmount, widgetDisplayFreshness, widgetResetPassed, widgetTime, widgetWindows, widgetWindowTone } from "./components/WidgetVisuals";
-import { getSettings, getWidgetState, isTauri, onSettingsChanged, onWidgetUpdated } from "./ipc";
+import { WidgetVisuals, widgetBalanceTitle, widgetBalanceTone, widgetClock, widgetCnyAmount, widgetDisplayFreshness, widgetResetPassed, widgetWindows, widgetWindowTone } from "./components/WidgetVisuals";
+import { getInitialSettings, getWidgetState, isTauri, onSettingsChanged, onWidgetUpdated } from "./ipc";
 import { useWidgetInteraction } from "./widgetInteraction";
 
 const INITIAL_STATE: WidgetState = {
@@ -70,7 +70,7 @@ function WidgetApp() {
       setOpacity(s.widget_opacity);
       void i18n.changeLanguage(resolveLang(s.language));
     };
-    void getSettings().then((s) => applySettings(s, false)).catch(() => {});
+    void getInitialSettings().then((s) => applySettings(s, false)).catch(() => {});
     const unSettings = onSettingsChanged((s) => applySettings(s, true));
     return () => {
       alive = false;
@@ -109,6 +109,7 @@ function WidgetApp() {
   const showStrip = edge && (phase === "strip" || phase === "dragging" || phase === "revealing" || phase === "docking");
   const view = phase === "strip" ? "dock" : details || mode === "bar" ? "rail" : "orbit";
   const now = Date.now();
+  const timeLabel = widgetClock(locale, true);
   const parts = [
     data.account_name,
     t(`widget.freshness.${widgetDisplayFreshness(data, now)}`),
@@ -123,22 +124,24 @@ function WidgetApp() {
       parts.push(t(data.balance_status === "unavailable" ? "widget.balanceUnavailable" : "widget.lowBalance"));
     }
   } else if (data.has_data || view === "dock") {
+    let percent: Intl.NumberFormat | undefined;
     for (const { metric, pct, resetAt } of widgetWindows(data)) {
       const period = t(`widget.period.${metric}`);
+      percent ??= new Intl.NumberFormat(locale, { maximumFractionDigits: 20 });
       parts.push(pct === null ? t("widget.windowUnknown", { period }) : t("widget.windowRemaining", {
-        period, pct: pct > 0 && pct < 1e-20 ? String(pct) : new Intl.NumberFormat(locale, { maximumFractionDigits: 20 }).format(pct),
+        period, pct: pct > 0 && pct < 1e-20 ? String(pct) : percent.format(pct),
       }));
       if (widgetWindowTone(data, pct, resetAt, now) === "critical") {
         parts.push(t("widget.windowCritical", { period }));
       }
       if (widgetResetPassed(resetAt, now)) parts.push(t("widget.windowResetPassed", { period }));
       else if (resetAt !== null) {
-        const time = widgetTime(resetAt, locale, true);
+        const time = timeLabel(resetAt);
         if (time !== null) parts.push(t("widget.windowResetAt", { period, time }));
       }
     }
   }
-  const updated = widgetTime(data.updated_at, locale, true);
+  const updated = timeLabel(data.updated_at);
   if (updated !== null) parts.push(t("widget.updatedAt", { time: updated }));
   const tip = parts.filter(Boolean).join(" · ");
   const className = [

@@ -1,0 +1,747 @@
+{
+  "empty": {
+    "current": {
+      "calls": 0,
+      "coverage": "partial",
+      "covered_days": 0,
+      "from": "2027-01-09",
+      "ongoing": true,
+      "parts": {
+        "cache_read": {
+          "known": 0,
+          "tokens": null
+        },
+        "cache_write": {
+          "known": 0,
+          "tokens": null
+        },
+        "input": {
+          "known": 0,
+          "tokens": null
+        },
+        "output": {
+          "known": 0,
+          "tokens": null
+        },
+        "reasoning": {
+          "known": 0,
+          "tokens": null
+        }
+      },
+      "through": "2027-01-15",
+      "tokens": null
+    },
+    "days": [
+      {
+        "calls": 0,
+        "coverage": "missing",
+        "day": "2027-01-09",
+        "last_scan_ms": null,
+        "tokens": null
+      },
+      {
+        "calls": 0,
+        "coverage": "missing",
+        "day": "2027-01-10",
+        "last_scan_ms": null,
+        "tokens": null
+      },
+      {
+        "calls": 0,
+        "coverage": "missing",
+        "day": "2027-01-11",
+        "last_scan_ms": null,
+        "tokens": null
+      },
+      {
+        "calls": 0,
+        "coverage": "missing",
+        "day": "2027-01-12",
+        "last_scan_ms": null,
+        "tokens": null
+      },
+      {
+        "calls": 0,
+        "coverage": "missing",
+        "day": "2027-01-13",
+        "last_scan_ms": null,
+        "tokens": null
+      },
+      {
+        "calls": 0,
+        "coverage": "missing",
+        "day": "2027-01-14",
+        "last_scan_ms": null,
+        "tokens": null
+      },
+      {
+        "calls": 0,
+        "coverage": "partial",
+        "day": "2027-01-15",
+        "last_scan_ms": 1800000000000,
+        "tokens": null
+      }
+    ],
+    "facets": {
+      "account": {
+        "entries": [],
+        "more": false
+      },
+      "agent": {
+        "entries": [],
+        "more": false
+      },
+      "model": {
+        "entries": [],
+        "more": false
+      },
+      "project": {
+        "entries": [],
+        "more": false
+      },
+      "source": {
+        "entries": [],
+        "more": false
+      }
+    },
+    "page": {
+      "calls": [],
+      "more": false,
+      "offset": 0
+    },
+    "previous": {
+      "calls": 0,
+      "coverage": "missing",
+      "covered_days": 0,
+      "from": "2027-01-02",
+      "ongoing": false,
+      "parts": {
+        "cache_read": {
+          "known": 0,
+          "tokens": null
+        },
+        "cache_write": {
+          "known": 0,
+          "tokens": null
+        },
+        "input": {
+          "known": 0,
+          "tokens": null
+        },
+        "output": {
+          "known": 0,
+          "tokens": null
+        },
+        "reasoning": {
+          "known": 0,
+          "tokens": null
+        }
+      },
+      "through": "2027-01-08",
+      "tokens": null
+    },
+    "snapshot": {
+      "at_ms": 1800000000000,
+      "key": "caf827ff2626343e84c0940f064fe683f4c936cf7e9ca939c33873ba004e43c5"
+    }
+  },
+  "filter": {
+    "account": "fixture-owner",
+    "agent": "agent-6f4de9b44efa0ed8",
+    "day": null,
+    "days": 7,
+    "model": "kimi-code/k3",
+    "project": "521b846a1cd856d928b191d6ecd9df5efdf8d073ffc02b8b85ba303ef113307d",
+    "source": "kimi"
+  },
+  "overview": {
+    "current": {
+      "calls": 6,
+      "coverage": "partial",
+      "covered_days": 0,
+      "from": "2027-01-09",
+      "ongoing": true,
+      "parts": {
+        "cache_read": {
+          "known": 6,
+          "tokens": 42
+        },
+        "cache_write": {
+          "known": 5,
+          "tokens": 5
+        },
+        "input": {
+          "known": 6,
+          "tokens": 76
+        },
+        "output": {
+          "known": 6,
+          "tokens": 11
+        },
+        "reasoning": {
+          "known": 1,
+          "tokens": 1
+        }
+      },
+      "through": "2027-01-15",
+      "tokens": 120
+    },
+    "days": [
+      {
+        "calls": 0,
+        "coverage": "missing",
+        "day": "2027-01-09",
+        "last_scan_ms": null,
+        "tokens": null
+      },
+      {
+        "calls": 0,
+        "coverage": "missing",
+        "day": "2027-01-10",
+        "last_scan_ms": null,
+        "tokens": null
+      },
+      {
+        "calls": 0,
+        "coverage": "missing",
+        "day": "2027-01-11",
+        "last_scan_ms": null,
+        "tokens": null
+      },
+      {
+        "calls": 0,
+        "coverage": "missing",
+        "day": "2027-01-12",
+        "last_scan_ms": null,
+        "tokens": null
+      },
+      {
+        "calls": 1,
+        "coverage": "partial",
+        "day": "2027-01-13",
+        "last_scan_ms": null,
+        "tokens": 20
+      },
+      {
+        "calls": 0,
+        "coverage": "missing",
+        "day": "2027-01-14",
+        "last_scan_ms": null,
+        "tokens": null
+      },
+      {
+        "calls": 5,
+        "coverage": "partial",
+        "day": "2027-01-15",
+        "last_scan_ms": 1800000000000,
+        "tokens": 100
+      }
+    ],
+    "facets": {
+      "account": {
+        "entries": [
+          {
+            "calls": 4,
+            "name": null,
+            "tokens": 80,
+            "value": "unassigned"
+          },
+          {
+            "calls": 2,
+            "name": null,
+            "tokens": 40,
+            "value": "fixture-owner"
+          }
+        ],
+        "more": false
+      },
+      "agent": {
+        "entries": [
+          {
+            "calls": 2,
+            "name": null,
+            "tokens": 40,
+            "value": "agent-6f4de9b44efa0ed8"
+          },
+          {
+            "calls": 1,
+            "name": null,
+            "tokens": 20,
+            "value": "agent-20d139fdf4e16926"
+          },
+          {
+            "calls": 1,
+            "name": null,
+            "tokens": 20,
+            "value": "agent-c0cf6c0a0f474778"
+          },
+          {
+            "calls": 1,
+            "name": null,
+            "tokens": 20,
+            "value": "build"
+          },
+          {
+            "calls": 1,
+            "name": null,
+            "tokens": 20,
+            "value": "main"
+          }
+        ],
+        "more": false
+      },
+      "model": {
+        "entries": [
+          {
+            "calls": 2,
+            "name": null,
+            "tokens": 40,
+            "value": "kimi-code/k3"
+          },
+          {
+            "calls": 1,
+            "name": null,
+            "tokens": 20,
+            "value": "coder"
+          },
+          {
+            "calls": 1,
+            "name": null,
+            "tokens": 20,
+            "value": "m"
+          },
+          {
+            "calls": 1,
+            "name": null,
+            "tokens": 20,
+            "value": "oc"
+          },
+          {
+            "calls": 1,
+            "name": null,
+            "tokens": 20,
+            "value": "opus"
+          }
+        ],
+        "more": false
+      },
+      "project": {
+        "entries": [
+          {
+            "calls": 4,
+            "name": "demo",
+            "tokens": 80,
+            "value": "521b846a1cd856d928b191d6ecd9df5efdf8d073ffc02b8b85ba303ef113307d"
+          },
+          {
+            "calls": 1,
+            "name": "demo",
+            "tokens": 20,
+            "value": "828470100f80884da3b3a6e5206d25bce7e2ef56003a4e9f1f57655e25f7ba04"
+          },
+          {
+            "calls": 1,
+            "name": null,
+            "tokens": 20,
+            "value": "f881bbd599e5f3957330e2fdc4e50180248ccfd2ccfedec6105186f587252821"
+          }
+        ],
+        "more": false
+      },
+      "source": {
+        "entries": [
+          {
+            "calls": 2,
+            "name": null,
+            "tokens": 40,
+            "value": "kimi"
+          },
+          {
+            "calls": 1,
+            "name": null,
+            "tokens": 20,
+            "value": "claude"
+          },
+          {
+            "calls": 1,
+            "name": null,
+            "tokens": 20,
+            "value": "codex"
+          },
+          {
+            "calls": 1,
+            "name": null,
+            "tokens": 20,
+            "value": "opencode"
+          },
+          {
+            "calls": 1,
+            "name": null,
+            "tokens": 20,
+            "value": "zcode"
+          }
+        ],
+        "more": false
+      }
+    },
+    "page": {
+      "calls": [
+        {
+          "account": "unassigned",
+          "agent": "agent-c0cf6c0a0f474778",
+          "cache_in_input": false,
+          "cache_read": 7,
+          "cache_write": 1,
+          "complete": true,
+          "input": 10,
+          "model": "opus",
+          "output": 2,
+          "project": "828470100f80884da3b3a6e5206d25bce7e2ef56003a4e9f1f57655e25f7ba04",
+          "project_name": "demo",
+          "reasoning": null,
+          "source": "claude",
+          "time": 1800000000000,
+          "tokens": 20
+        },
+        {
+          "account": "unassigned",
+          "agent": "main",
+          "cache_in_input": true,
+          "cache_read": 7,
+          "cache_write": null,
+          "complete": true,
+          "input": 18,
+          "model": "coder",
+          "output": 2,
+          "project": "521b846a1cd856d928b191d6ecd9df5efdf8d073ffc02b8b85ba303ef113307d",
+          "project_name": "demo",
+          "reasoning": null,
+          "source": "codex",
+          "time": 1800000000000,
+          "tokens": 20
+        },
+        {
+          "account": "fixture-owner",
+          "agent": "agent-6f4de9b44efa0ed8",
+          "cache_in_input": false,
+          "cache_read": 7,
+          "cache_write": 1,
+          "complete": true,
+          "input": 10,
+          "model": "kimi-code/k3",
+          "output": 2,
+          "project": "521b846a1cd856d928b191d6ecd9df5efdf8d073ffc02b8b85ba303ef113307d",
+          "project_name": "demo",
+          "reasoning": null,
+          "source": "kimi",
+          "time": 1800000000000,
+          "tokens": 20
+        },
+        {
+          "account": "unassigned",
+          "agent": "build",
+          "cache_in_input": false,
+          "cache_read": 7,
+          "cache_write": 1,
+          "complete": true,
+          "input": 10,
+          "model": "oc",
+          "output": 1,
+          "project": "521b846a1cd856d928b191d6ecd9df5efdf8d073ffc02b8b85ba303ef113307d",
+          "project_name": "demo",
+          "reasoning": 1,
+          "source": "opencode",
+          "time": 1800000000000,
+          "tokens": 20
+        },
+        {
+          "account": "unassigned",
+          "agent": "agent-20d139fdf4e16926",
+          "cache_in_input": true,
+          "cache_read": 7,
+          "cache_write": 1,
+          "complete": true,
+          "input": 18,
+          "model": "m",
+          "output": 2,
+          "project": "f881bbd599e5f3957330e2fdc4e50180248ccfd2ccfedec6105186f587252821",
+          "project_name": null,
+          "reasoning": null,
+          "source": "zcode",
+          "time": 1800000000000,
+          "tokens": 20
+        },
+        {
+          "account": "fixture-owner",
+          "agent": "agent-6f4de9b44efa0ed8",
+          "cache_in_input": false,
+          "cache_read": 7,
+          "cache_write": 1,
+          "complete": true,
+          "input": 10,
+          "model": "kimi-code/k3",
+          "output": 2,
+          "project": "521b846a1cd856d928b191d6ecd9df5efdf8d073ffc02b8b85ba303ef113307d",
+          "project_name": "demo",
+          "reasoning": null,
+          "source": "kimi",
+          "time": 1799827200000,
+          "tokens": 20
+        }
+      ],
+      "more": false,
+      "offset": 0
+    },
+    "previous": {
+      "calls": 1,
+      "coverage": "partial",
+      "covered_days": 0,
+      "from": "2027-01-02",
+      "ongoing": false,
+      "parts": {
+        "cache_read": {
+          "known": 1,
+          "tokens": 7
+        },
+        "cache_write": {
+          "known": 1,
+          "tokens": 1
+        },
+        "input": {
+          "known": 1,
+          "tokens": 10
+        },
+        "output": {
+          "known": 1,
+          "tokens": 2
+        },
+        "reasoning": {
+          "known": 0,
+          "tokens": null
+        }
+      },
+      "through": "2027-01-08",
+      "tokens": 20
+    },
+    "snapshot": {
+      "at_ms": 1800000000000,
+      "key": "544b487bdf1e00893dff8d09649610f5c98196457fa4cbe84c8ad6deb610f7c3"
+    }
+  },
+  "selected": {
+    "current": {
+      "calls": 2,
+      "coverage": "partial",
+      "covered_days": 0,
+      "from": "2027-01-09",
+      "ongoing": true,
+      "parts": {
+        "cache_read": {
+          "known": 2,
+          "tokens": 14
+        },
+        "cache_write": {
+          "known": 2,
+          "tokens": 2
+        },
+        "input": {
+          "known": 2,
+          "tokens": 20
+        },
+        "output": {
+          "known": 2,
+          "tokens": 4
+        },
+        "reasoning": {
+          "known": 0,
+          "tokens": null
+        }
+      },
+      "through": "2027-01-15",
+      "tokens": 40
+    },
+    "days": [
+      {
+        "calls": 0,
+        "coverage": "missing",
+        "day": "2027-01-09",
+        "last_scan_ms": null,
+        "tokens": null
+      },
+      {
+        "calls": 0,
+        "coverage": "missing",
+        "day": "2027-01-10",
+        "last_scan_ms": null,
+        "tokens": null
+      },
+      {
+        "calls": 0,
+        "coverage": "missing",
+        "day": "2027-01-11",
+        "last_scan_ms": null,
+        "tokens": null
+      },
+      {
+        "calls": 0,
+        "coverage": "missing",
+        "day": "2027-01-12",
+        "last_scan_ms": null,
+        "tokens": null
+      },
+      {
+        "calls": 1,
+        "coverage": "partial",
+        "day": "2027-01-13",
+        "last_scan_ms": null,
+        "tokens": 20
+      },
+      {
+        "calls": 0,
+        "coverage": "missing",
+        "day": "2027-01-14",
+        "last_scan_ms": null,
+        "tokens": null
+      },
+      {
+        "calls": 1,
+        "coverage": "partial",
+        "day": "2027-01-15",
+        "last_scan_ms": 1800000000000,
+        "tokens": 20
+      }
+    ],
+    "facets": {
+      "account": {
+        "entries": [
+          {
+            "calls": 2,
+            "name": null,
+            "tokens": 40,
+            "value": "fixture-owner"
+          }
+        ],
+        "more": false
+      },
+      "agent": {
+        "entries": [
+          {
+            "calls": 2,
+            "name": null,
+            "tokens": 40,
+            "value": "agent-6f4de9b44efa0ed8"
+          }
+        ],
+        "more": false
+      },
+      "model": {
+        "entries": [
+          {
+            "calls": 2,
+            "name": null,
+            "tokens": 40,
+            "value": "kimi-code/k3"
+          }
+        ],
+        "more": false
+      },
+      "project": {
+        "entries": [
+          {
+            "calls": 2,
+            "name": "demo",
+            "tokens": 40,
+            "value": "521b846a1cd856d928b191d6ecd9df5efdf8d073ffc02b8b85ba303ef113307d"
+          }
+        ],
+        "more": false
+      },
+      "source": {
+        "entries": [
+          {
+            "calls": 2,
+            "name": null,
+            "tokens": 40,
+            "value": "kimi"
+          }
+        ],
+        "more": false
+      }
+    },
+    "page": {
+      "calls": [
+        {
+          "account": "fixture-owner",
+          "agent": "agent-6f4de9b44efa0ed8",
+          "cache_in_input": false,
+          "cache_read": 7,
+          "cache_write": 1,
+          "complete": true,
+          "input": 10,
+          "model": "kimi-code/k3",
+          "output": 2,
+          "project": "521b846a1cd856d928b191d6ecd9df5efdf8d073ffc02b8b85ba303ef113307d",
+          "project_name": "demo",
+          "reasoning": null,
+          "source": "kimi",
+          "time": 1800000000000,
+          "tokens": 20
+        },
+        {
+          "account": "fixture-owner",
+          "agent": "agent-6f4de9b44efa0ed8",
+          "cache_in_input": false,
+          "cache_read": 7,
+          "cache_write": 1,
+          "complete": true,
+          "input": 10,
+          "model": "kimi-code/k3",
+          "output": 2,
+          "project": "521b846a1cd856d928b191d6ecd9df5efdf8d073ffc02b8b85ba303ef113307d",
+          "project_name": "demo",
+          "reasoning": null,
+          "source": "kimi",
+          "time": 1799827200000,
+          "tokens": 20
+        }
+      ],
+      "more": false,
+      "offset": 0
+    },
+    "previous": {
+      "calls": 1,
+      "coverage": "partial",
+      "covered_days": 0,
+      "from": "2027-01-02",
+      "ongoing": false,
+      "parts": {
+        "cache_read": {
+          "known": 1,
+          "tokens": 7
+        },
+        "cache_write": {
+          "known": 1,
+          "tokens": 1
+        },
+        "input": {
+          "known": 1,
+          "tokens": 10
+        },
+        "output": {
+          "known": 1,
+          "tokens": 2
+        },
+        "reasoning": {
+          "known": 0,
+          "tokens": null
+        }
+      },
+      "through": "2027-01-08",
+      "tokens": 20
+    },
+    "snapshot": {
+      "at_ms": 1800000000000,
+      "key": "6850d2b02fbefe4013626ab969ad97bdeb2ede904cb7029b32bfd8f4790228ff"
+    }
+  }
+}

@@ -1,4 +1,5 @@
 {
+  "statisticsLink": {"open":"用量统计","short":"统计","failed":"打开失败，请重试"},
   "zcode": {
     "newDiscovery": "发现新的 ZCode 会员用量",
     "ignoreDiscovery": "忽略",

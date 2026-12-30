@@ -36,9 +36,9 @@ use kimicodebar::{history, i18n, local_usage};
 use tauri::{AppHandle, Emitter, Manager};
 
 use super::{
-    any_low_warning, apply_monthly_checked, assemble_panel_state, has_any_credential, now_unix,
-    quota_is_placeholder, total_silence, worst_account_tooltip, AccountRuntime, AppState, Inner,
-    PanelState, QuotaFetchStatus,
+    any_low_warning, apply_monthly_checked, has_any_credential, now_unix, quota_is_placeholder,
+    total_silence, worst_account_tooltip, AccountRuntime, AppState, Inner, PanelState, PanelUpdate,
+    QuotaFetchStatus,
 };
 use crate::tray;
 
@@ -429,6 +429,14 @@ fn apply_update(
     now: i64,
     quota_fetched_at: &mut HashMap<String, i64>,
 ) -> bool {
+    let id = match &update {
+        AccountUpdate::Quota { account_id, .. }
+        | AccountUpdate::Monthly { account_id, .. }
+        | AccountUpdate::Membership { account_id, .. } => account_id,
+    };
+    if inner.invalidated.contains(id) {
+        return false;
+    }
     match update {
         AccountUpdate::Quota {
             account_id,
@@ -622,7 +630,7 @@ pub(super) fn apply_outcomes(
             );
         }
     }
-    (assemble_panel_state(inner), any_quota_success)
+    (super::assemble_panel_state(inner), any_quota_success)
 }
 
 // ---------------------------------------------------------------------------
@@ -632,6 +640,9 @@ pub(super) fn apply_outcomes(
 /// 一轮刷新里对外的动作（通知段）。生产实现联动悬浮球 / 托盘 / 事件 / 后台补扫；
 /// 单测用记录器断言先后顺序
 trait RoundHooks {
+    fn needs_loading_panel(&self) -> bool {
+        true
+    }
     /// loading 置位后（悬浮球同步转圈态）
     fn started(&self, panel: &PanelState);
     /// 部分账号的结局已提交（整轮仍在进行，panel.loading == true）：立即更新悬浮球并广播
@@ -640,6 +651,7 @@ trait RoundHooks {
     fn finished(&self, panel: &PanelState);
     /// 远端结果已提交：更新托盘并广播 quota-updated
     fn delivered(&self, panel: &PanelState);
+    fn broadcast(&self, _update: &PanelUpdate) {}
     /// 远端结果送达之后：后台补扫本地日志（不等待）
     fn scan_in_background(&self);
 }
@@ -647,24 +659,22 @@ trait RoundHooks {
 struct LiveHooks<'a>(&'a AppHandle);
 
 impl RoundHooks for LiveHooks<'_> {
-    fn started(&self, panel: &PanelState) {
-        if !total_silence()
+    fn needs_loading_panel(&self) -> bool {
+        !total_silence()
             && self
                 .0
                 .get_webview_window(crate::widget::WIDGET_LABEL)
                 .is_some()
-        {
+    }
+
+    fn started(&self, panel: &PanelState) {
+        if !total_silence() {
             crate::widget::emit_widget_state(self.0, panel);
         }
     }
 
     fn progress(&self, panel: &PanelState) {
-        if !total_silence()
-            && self
-                .0
-                .get_webview_window(crate::widget::WIDGET_LABEL)
-                .is_some()
-        {
+        if !total_silence() {
             crate::widget::emit_widget_state(self.0, panel);
         }
         self.delivered(panel);
@@ -696,9 +706,12 @@ impl RoundHooks for LiveHooks<'_> {
             any_low_warning(panel),
             worst_account_tooltip(panel, lang),
         );
+    }
 
-        // 通知前端状态已变化
-        let _ = self.0.emit("quota-updated", panel);
+    fn broadcast(&self, update: &PanelUpdate) {
+        if !total_silence() {
+            let _ = self.0.emit("quota-updated", update);
+        }
     }
 
     fn scan_in_background(&self) {
@@ -720,10 +733,11 @@ fn apply_and_publish<H: RoundHooks>(
         for update in batch {
             quota_ok |= apply_update(&mut inner, update, now_unix(), quota_fetched_at);
         }
-        (assemble_panel_state(&inner), quota_ok)
+        (PanelUpdate::capture(&mut inner, false), quota_ok)
     };
     *any_quota_success |= quota_ok;
     hooks.progress(&panel);
+    hooks.broadcast(&panel);
 }
 
 /// 一轮刷新（不持刷新锁；锁由 do_refresh 持）：
@@ -734,18 +748,31 @@ async fn refresh_round<S: FetchSteps, H: RoundHooks>(
     steps: S,
     hooks: &H,
     budgets: Budgets,
-) -> PanelState {
-    let accounts = storage::load_settings().unwrap_or_default().accounts;
-    tracing::info!("开始刷新配额（{} 个账号）", accounts.len());
-    let started = {
+) -> PanelUpdate {
+    // Only the widget consumes this intermediate snapshot. Avoid a full
+    // round of credential checks when it is absent. Keep window lookups
+    // outside the state lock and recheck a concurrent widget creation.
+    let needs_loading = hooks.needs_loading_panel();
+    let (accounts, started) = {
         let mut inner = state.inner.lock().unwrap();
+        let settings = storage::load_settings().unwrap_or_default();
+        inner.invalidated.clear();
+        // A first cache reply may still be in flight to the panel.
+        if inner.sequence.usage_revision != 0 {
+            inner.startup_read = None;
+        }
         inner.loading = true;
         for runtime in inner.accounts.values_mut() {
             runtime.monthly_live = false;
         }
-        assemble_panel_state(&inner)
+        let panel = needs_loading
+            .then(|| super::assemble_panel_state_with(&inner, &settings, &has_any_credential));
+        (settings.accounts, panel)
     };
-    hooks.started(&started);
+    tracing::info!("开始刷新配额（{} 个账号）", accounts.len());
+    if let Some(panel) = started.or_else(|| hooks.needs_loading_panel().then(|| state.snapshot())) {
+        hooks.started(&panel);
+    }
 
     let epochs = monthly_epochs(state, &accounts);
     let jobs: Vec<(Account, u64)> = accounts
@@ -821,7 +848,8 @@ async fn refresh_round<S: FetchSteps, H: RoundHooks>(
                 apply_update(&mut inner, update, now_unix(), &mut quota_fetched_at);
         }
         inner.loading = false;
-        assemble_panel_state(&inner)
+        inner.invalidated.clear();
+        PanelUpdate::capture(&mut inner, true)
     };
     hooks.finished(&panel);
 
@@ -830,6 +858,7 @@ async fn refresh_round<S: FetchSteps, H: RoundHooks>(
         tracing::info!("配额已更新");
     }
     hooks.delivered(&panel);
+    hooks.broadcast(&panel);
 
     // 再补扫本地日志：v1.12.0 在广播前 await 扫描，一个不可达的扫描目录就能
     // 把全部账号的刷新结果扣住几十秒。扫描是派生数据，不该挡在远端结果前面
@@ -858,10 +887,10 @@ pub(crate) fn kick_local_scan(app: &AppHandle) {
     }
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
-        let before = local_usage::latest_view().and_then(|view| view.health.last_scan_at);
-        let settled = tokio::task::spawn_blocking(local_usage::scan).await;
+        let before = local_usage::latest_times().last_scan_at;
+        let settled = tokio::task::spawn_blocking(local_usage::scan_times).await;
         LOCAL_SCAN_NOTIFY.store(false, Ordering::SeqCst);
-        let Ok(view) = settled else {
+        let Ok(times) = settled else {
             return;
         };
         if !total_silence() {
@@ -870,17 +899,27 @@ pub(crate) fn kick_local_scan(app: &AppHandle) {
                 crate::polling::notify_zcode_discovery(&notice_app)
             })
             .await;
-            if scan_settled(before, view.health.last_scan_at) {
+            if !publish_automatic_cleanup(&app) && scan_settled(before, times.last_scan_at) {
                 let _ = app.emit("local-usage-updated", ());
             }
         }
     });
 }
 
+pub(super) fn publish_automatic_cleanup(app: &AppHandle) -> bool {
+    if !local_usage::history::take_automatic_cleanup() {
+        return false;
+    }
+    if app.emit("local-usage-updated", "history-cleared").is_err() {
+        tracing::warn!("Could not invalidate expired usage history");
+    }
+    true
+}
+
 /// 刷新主流程（轮询 / 托盘菜单"刷新" / 面板显示时共用）：一轮刷新全部账号。
 /// 单航班合并：并发调用排队等在途刷新完成，各自拿到完整新状态；
 /// 每个账号逐步限时，保证 loading 永远不会被永久置位
-pub(crate) async fn do_refresh(app: &AppHandle) -> PanelState {
+pub(crate) async fn do_refresh(app: &AppHandle) -> PanelUpdate {
     let state = app.state::<AppState>();
     let _permit = state.refresh_lock.lock().await;
     refresh_round(&state, LiveSteps, &LiveHooks(app), LIVE_BUDGETS).await
@@ -1200,8 +1239,15 @@ fn truncate_raw_body(mut body: String) -> String {
         }
         body.truncate(end);
     }
+    if body.capacity() > MAX {
+        body.shrink_to_fit();
+    }
     body
 }
 
+#[cfg(test)]
+mod loading_tests;
+#[cfg(test)]
+mod memory_tests;
 #[cfg(test)]
 mod tests;

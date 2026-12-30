@@ -10,6 +10,16 @@
     "beforeBuildCommand": "npm run build"
   },
   "app": {
+    "security": {
+      "capabilities": [
+        "default",
+        {
+          "identifier": "statistics-events",
+          "windows": ["statistics"],
+          "permissions": ["core:event:allow-listen", "core:event:allow-unlisten"]
+        }
+      ]
+    },
     "windows": [
       {
         "label": "main",

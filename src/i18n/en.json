@@ -1,4 +1,5 @@
 {
+  "statisticsLink": {"open":"Usage statistics","short":"Usage","failed":"Could not open. Retry."},
   "zcode": {
     "newDiscovery": "New ZCode membership usage",
     "ignoreDiscovery": "Dismiss",

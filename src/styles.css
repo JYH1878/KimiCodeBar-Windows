@@ -762,6 +762,11 @@ body,
   100% { transform: translateX(0); }
 }
 
+/* 只暂停隐藏主面板的眨眼与转眼。再次显示时从原相位继续。 */
+:root[data-panel-hidden] .footer .mascot :is(.tuanzi-eye, .tuanzi-eyes) {
+  animation-play-state: paused;
+}
+
 /* 系统"减少动态效果"开启时静止 */
 @media (prefers-reduced-motion: reduce) {
   .tuanzi-eye,
@@ -1296,16 +1301,18 @@ body,
 
 .footer-actions {
   display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
   gap: 6px;
 }
 
-/* 底栏两按钮同尺寸同行高：inline-flex 使图标与文字垂直居中，固定高度消除 ⟳ 字符与齿轮 SVG 的度量差 */
+/* 底栏按钮统一行高：inline-flex 使图标与文字垂直居中，固定高度消除 ⟳ 字符与齿轮 SVG 的度量差 */
 .footer-actions .btn {
   display: inline-flex;
   align-items: center;
   gap: 4px;
   height: 24px;
-  padding: 0 10px;
+  padding: 0 7px;
 }
 
 /* 底栏左侧：更新徽标与"更新于"时间横向对齐 */
@@ -2204,3 +2211,25 @@ input[type="range"] {
 .quota-status:focus > .quota-status-basis, .quota-status:hover > .quota-status-basis { display: block; }
 .ov-head > .seg { flex: 1; }
 .ov-head .seg-item { flex: 1; white-space: nowrap; min-width: 0; padding-inline: 6px; }
+
+.settings-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.statistics-launcher {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.statistics-launcher .btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+}
+.footer-actions .statistics-launcher .btn { color: var(--accent-text); }
+.footer-actions .statistics-launcher [role="alert"] { max-width: 150px; }

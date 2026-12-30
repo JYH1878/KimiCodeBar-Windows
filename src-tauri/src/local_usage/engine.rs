@@ -15,6 +15,9 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
+#[cfg(test)]
+mod wire_tests;
+
 use chrono::{NaiveDate, TimeZone};
 
 use super::claude;
@@ -22,7 +25,7 @@ use super::codex;
 use super::health::{
     kinds, scan_state_of, LocalSourceHealth, ScanHealth, ScanStatus, SourceState, UnassignedSummary,
 };
-use super::history::{self, Change, Identity};
+use super::history::{self, Change};
 use super::lines::{kind_counts, KindCounts, LineCounts, Parsed};
 use super::opencode;
 use super::state::{load_state, save_state, FileCursor, FileIdent, LogKind, ScanState};
@@ -291,29 +294,33 @@ fn adopt_cursor(state: &mut ScanState, adoption: &CursorAdoption, new_ident: Fil
 
 /// 计算本轮全部认领并落实到状态
 fn apply_adoptions(discovered: &[Discovered], state: &mut ScanState) {
-    let idents: HashMap<&str, FileIdent> = discovered
+    // Existing paths still undergo normal identity, anchor and prefix
+    // checks in tail_file. Only a new path can adopt another cursor.
+    if state.files.is_empty() || discovered.iter().all(|f| state.files.contains_key(&f.key)) {
+        return;
+    }
+    let adoptions = adopt_cursors(discovered, state);
+    if adoptions.is_empty() {
+        return;
+    }
+    let by_key: HashMap<&str, &Discovered> = discovered
         .iter()
-        .map(|file| (file.key.as_str(), file.ident))
+        .map(|file| (file.key.as_str(), file))
         .collect();
-    let roots: HashMap<&str, &str> = discovered
-        .iter()
-        .map(|file| (file.key.as_str(), file.source_root.as_str()))
-        .collect();
-    for adoption in adopt_cursors(discovered, state) {
-        let new_ident = idents
-            .get(adoption.new.as_str())
-            .copied()
-            .unwrap_or_default();
-        adopt_cursor(state, &adoption, new_ident);
-        if let Some(&root) = roots.get(adoption.new.as_str()).filter(|r| !r.is_empty()) {
-            state.origins.insert(adoption.new.clone(), root.to_string());
+    for adoption in adoptions {
+        let file = by_key[adoption.new.as_str()];
+        adopt_cursor(state, &adoption, file.ident);
+        if !file.source_root.is_empty() {
+            state.origins.insert(adoption.new, file.source_root.clone());
         }
     }
 }
 
 /// 一个 Kimi wire 文件的续读 + 解析产物（事件已按快照归桶）
 pub(super) struct WireFileScan {
-    pub usage: Vec<(String, UsageEvent)>,
+    // A wire record already has both a stable ID and an owner. Stage
+    // ledger entries directly so the first batch can move into the scan.
+    usage: Vec<Change>,
     pub steps: Vec<(String, StepSample)>,
     pub cursor: FileCursor,
     /// 会话最近所见模型（本文件没有可记忆的模型时沿用入参）
@@ -321,10 +328,6 @@ pub(super) struct WireFileScan {
     /// 文件尾部残行字节数（> 0 = 有写入中的残行）
     pub partial_tail: u64,
     pub counts: HarnessCounts,
-    /// 解析成功但归属不到任何账号的用量事件条数
-    pub unassigned_events: u64,
-    /// 本轮读到的最近一条用量事件时间（epoch 毫秒）
-    pub last_event_at: Option<i64>,
 }
 
 /// 续读并解析一个 Kimi wire.jsonl：打开失败返回 None（调用方保留旧游标，下轮重试）
@@ -334,17 +337,32 @@ fn scan_wire_file(
     prior: Option<&FileCursor>,
     session_model_before: Option<String>,
 ) -> Option<WireFileScan> {
-    let tail_read = tail::tail_file(&file.path, LogKind::Kimi, prior)?;
     let mut scan = WireFileScan {
         usage: Vec::new(),
         steps: Vec::new(),
-        cursor: tail_read.cursor,
+        cursor: FileCursor::default(),
         session_model: session_model_before,
-        partial_tail: tail_read.partial_tail,
+        partial_tail: 0,
         counts: HarnessCounts::default(),
-        unassigned_events: 0,
-        last_event_at: None,
     };
+    (scan.cursor, scan.partial_tail) = tail::wire_windows(&file.path, prior, |batch| {
+        collect_wire(file, attribution, batch, &mut scan);
+    })?;
+    Some(scan)
+}
+
+fn collect_wire(
+    file: &Discovered,
+    attribution: &Attribution,
+    tail_read: &tail::TailRead,
+    scan: &mut WireFileScan,
+) {
+    // An unchanged tail still went through the complete identity and
+    // anchor checks. It needs neither a session key nor a project key.
+    let mut lines = tail_read.lines().peekable();
+    if lines.peek().is_none() {
+        return;
+    }
     // 会话级模型记忆（随 scan-state 落盘，增量续扫跨批次保留）：usage.record / 带 model
     // 的 step.end 推进它，供缺 model 的 step.end 跟随会话实际模型归属
     // （修 v1.10.0 直接退 CLI 兜底把 DeepSeek 会话的速率采样张冠李戴到 Kimi 桶）
@@ -366,19 +384,15 @@ fn scan_wire_file(
             .collect();
         history::fingerprint(&(&file.source_root, segments))
     };
-    let session = session_parts.map(session_id);
     let parent = session_parts
         .filter(|parts| parts.len() > 2)
         .map(|parts| session_id(&parts[..parts.len() - 2]));
-    for (line, prefix) in tail_read.lines.iter().zip(tail_read.line_prefixes) {
-        match classify_kimi_line(line) {
+    let mut shared = None;
+    for (line, prefix) in lines {
+        match classify_kimi_line(&line) {
             Parsed::Usage(KimiUsage::Record(mut event)) => {
-                event.history = Identity::new(
-                    "kimi",
-                    &history::fingerprint(&(&file.key, prefix)),
-                    session.as_deref(),
-                );
-                event.history.set_parent(parent.as_deref());
+                event.history.source = "kimi".to_owned();
+                event.history.key = history::fingerprint(&(&file.key, prefix));
                 event.history.copy_proof = parent
                     .as_ref()
                     .map(|id| history::fingerprint(&(id, prefix)));
@@ -386,24 +400,36 @@ fn scan_wire_file(
                     .ident
                     .strong()
                     .map(|id| history::fingerprint(&(id, prefix)));
-                event.history.input = Some(event.input_total);
-                event.history.output = Some(event.tokens.saturating_sub(event.input_total));
-                event.history.cache = Some(event.cache_read);
                 scan.counts.lines.usage += 1;
                 // "unknown" 是缺 model 的占位桶，不是真实模型，不做记忆
-                if event.model != "unknown" {
+                if event.model != "unknown"
+                    && scan.session_model.as_deref() != Some(event.model.as_str())
+                {
                     scan.session_model = Some(event.model.clone());
                 }
                 let bucket = attribute(&event.model, attribution);
-                if bucket == UNASSIGNED_BUCKET {
-                    scan.unassigned_events += 1;
-                }
-                if let Some(latest) = scan.last_event_at {
-                    scan.last_event_at = Some(latest.max(event.ts_ms));
+                // These defaults are identical for every record in this
+                // file window. Never serialize the defaults to a cursor.
+                let change = if let Some(parts) = session_parts {
+                    let labels = shared.get_or_insert_with(|| {
+                        std::sync::Arc::new(history::WireLabels {
+                            session: history::fingerprint(&session_id(parts)),
+                            parent: parent.as_ref().map(history::fingerprint),
+                            project: super::dimensions::Project::opaque(
+                                "kimi-workspace",
+                                &history::fingerprint(&(
+                                    &file.source_root,
+                                    parts[0].as_os_str().to_string_lossy(),
+                                )),
+                            ),
+                            agent: if parts.len() > 2 { "subagent" } else { "main" },
+                        })
+                    });
+                    Change::Wire(bucket, *event, labels.clone())
                 } else {
-                    scan.last_event_at = Some(event.ts_ms);
-                }
-                scan.usage.push((bucket, *event));
+                    Change::Put(bucket, *event)
+                };
+                scan.usage.push(change);
             }
             Parsed::Usage(KimiUsage::Step(step)) => {
                 if let Some(model) = &step.model {
@@ -429,7 +455,6 @@ fn scan_wire_file(
             Parsed::Unrecognized(kind) => scan.counts.unrecognized(kind),
         }
     }
-    Some(scan)
 }
 
 /// harness 事件的归属桶：key 与账号登记的任一 key 精确相等 → 该账号；否则未归属
@@ -503,28 +528,23 @@ pub(super) fn logs(roots: &[PathBuf], wire: bool) -> (Vec<PathBuf>, bool) {
 /// （防 /tmp/x 误清 /tmp/x2）；root 与状态键同源归一（tail::path_key）。
 /// 已知取舍（拍板接受）：root 长期不可达时其下真被删的文件条目休眠不清理
 /// （不占 CPU 不读盘，体积可忽略）；WSL 发行版整体卸载会留死条目，同样无害。
-fn cleanup_missing(state: &mut ScanState, scanned_roots: &[String], present: &HashSet<String>) {
+fn cleanup_missing(
+    state: &mut ScanState,
+    scanned_roots: &[String],
+    present: impl Fn(&str) -> bool,
+) {
     let under_scanned_root = |path: &String| {
         let path = Path::new(path.as_str());
         scanned_roots
             .iter()
             .any(|root| path.starts_with(root.as_str()))
     };
-    state
-        .files
-        .retain(|path, _| present.contains(path) || !under_scanned_root(path));
-    state
-        .origins
-        .retain(|path, _| present.contains(path) || !under_scanned_root(path));
-    state
-        .codex_models
-        .retain(|path, _| present.contains(path) || !under_scanned_root(path));
-    state
-        .codex_totals
-        .retain(|path, _| present.contains(path) || !under_scanned_root(path));
-    state
-        .kimi_models
-        .retain(|path, _| present.contains(path) || !under_scanned_root(path));
+    let keep = |path: &String| present(path) || !under_scanned_root(path);
+    state.files.retain(|path, _| keep(path));
+    state.origins.retain(|path, _| keep(path));
+    state.codex_models.retain(|path, _| keep(path));
+    state.codex_totals.retain(|path, _| keep(path));
+    state.kimi_models.retain(|path, _| keep(path));
 }
 
 /// 未归属汇总（纯函数）：today / 近 7 天 / 保留窗口合计 + 事件累计数 + 统计时段。
@@ -573,7 +593,7 @@ fn unassigned_summary(state: &ScanState, today: NaiveDate, measured: bool) -> Un
 
 /// 由落盘状态拼健康快照（进程启动后尚未扫过时用）：状态恒为 never，数字来自账本
 pub(super) fn persisted_health(state_path: &Path, today: NaiveDate) -> ScanHealth {
-    let state = load_state(state_path);
+    let state = history::verified_cache(state_path, today);
     ScanHealth {
         state: ScanStatus::Never,
         last_scan_at: state.last_scan_at,
@@ -603,7 +623,15 @@ where
         .enumerate()
         .map(|(idx, _)| LocalSourceHealth::new(kinds::KIMI_CLI, idx as u32 + 1, SourceState::Ok))
         .collect();
-    scan_full_with(scan_targets, harness, &[], sources, state_path, now_ms, tz)
+    scan_full_with(
+        scan_targets,
+        harness,
+        Vec::new(),
+        sources,
+        (state_path, None),
+        now_ms,
+        tz,
+    )
 }
 
 /// harness 目录来源的初态：目录在 = 待扫（随后按文件数落 Ok / Empty），不在 = 未安装
@@ -625,6 +653,46 @@ struct SourceTally {
 }
 
 impl SourceTally {
+    fn account<Tz: TimeZone>(
+        &mut self,
+        event: &UsageEvent,
+        bucket: &str,
+        state: &mut ScanState,
+        tz: &Tz,
+    ) where
+        Tz::Offset: std::fmt::Display,
+    {
+        #[cfg(test)]
+        super::coverage_tests::record(bucket, event);
+        self.unassigned_events += u64::from(bucket == UNASSIGNED_BUCKET);
+        self.last_event_at = Some(
+            self.last_event_at
+                .map_or(event.ts_ms, |old| old.max(event.ts_ms)),
+        );
+        let totals = match state.buckets.get_mut(bucket) {
+            Some(totals) => totals,
+            None => state.buckets.entry(bucket.to_owned()).or_default(),
+        };
+        totals.add(event, tz);
+    }
+
+    fn add_wire<Tz: TimeZone>(&mut self, batch: Vec<Change>, state: &mut ScanState, tz: &Tz)
+    where
+        Tz::Offset: std::fmt::Display,
+    {
+        for change in &batch {
+            let (Change::Put(bucket, event) | Change::Wire(bucket, event, _)) = change else {
+                unreachable!("wire files only append usage");
+            };
+            self.account(event, bucket, state, tz);
+        }
+        if state.history_changes.is_empty() {
+            state.history_changes = batch;
+        } else {
+            state.history_changes.extend(batch);
+        }
+    }
+
     /// 记一批已归桶的事件：入账 + 未归属计数 + 最近事件时间
     fn add_events<Tz: TimeZone>(
         &mut self,
@@ -636,20 +704,7 @@ impl SourceTally {
         Tz::Offset: std::fmt::Display,
     {
         for event in events {
-            #[cfg(test)]
-            super::coverage_tests::record(bucket, &event);
-            if bucket == UNASSIGNED_BUCKET {
-                self.unassigned_events += 1;
-            }
-            let latest = self
-                .last_event_at
-                .map_or(event.ts_ms, |old| old.max(event.ts_ms));
-            self.last_event_at = Some(latest);
-            state
-                .buckets
-                .entry(bucket.to_string())
-                .or_default()
-                .add(&event, tz);
+            self.account(&event, bucket, state, tz);
             if !event.history.key.is_empty() {
                 state
                     .history_changes
@@ -666,9 +721,9 @@ impl SourceTally {
 pub(super) fn scan_full_with<Tz: TimeZone>(
     scan_targets: &[(PathBuf, Attribution)],
     harness: &HarnessInput,
-    extra_results: &[ExtraRootScan],
+    extra_results: Vec<ExtraRootScan>,
     mut sources: Vec<LocalSourceHealth>,
-    state_path: &Path,
+    (state_path, saved): (&Path, Option<ScanState>),
     now_ms: i64,
     tz: &Tz,
 ) -> ScanView
@@ -681,7 +736,7 @@ where
     };
     let today = now_dt.date_naive();
 
-    let mut state = load_state(state_path);
+    let mut state = saved.unwrap_or_else(|| load_state(state_path));
     let durable = history::Evidence::open(state_path, &mut state);
     for aggregator in state.buckets.values_mut() {
         aggregator.prune(today);
@@ -866,9 +921,9 @@ where
             sources[zcode_index].state = SourceState::ReadError;
         }
     }
-    let mut present: HashSet<String> = HashSet::new();
+    let mut present = HashSet::with_capacity(discovered.len());
     for file in &discovered {
-        present.insert(file.key.clone());
+        present.insert(file.key.as_str());
         let source = file.source;
         let prior = state.files.get(&file.key).copied();
 
@@ -893,11 +948,11 @@ where
                             .insert(file.key.clone(), file.source_root.clone());
                     }
                     if let Some(model) = scan.session_model {
-                        state.kimi_models.insert(file.key.clone(), model);
+                        state
+                            .kimi_models
+                            .insert(file.key.clone(), history::safe_model(&model).to_owned());
                     }
-                    for (bucket, event) in scan.usage {
-                        tallies[source].add_events([event], &bucket, &mut state, tz);
-                    }
+                    tallies[source].add_wire(scan.usage, &mut state, tz);
                     for (bucket, sample) in scan.steps {
                         state.buckets.entry(bucket).or_default().add_step(sample);
                     }
@@ -926,7 +981,7 @@ where
             LogKind::Claude => {
                 let bucket = harness_bucket(claude_key.as_deref(), &harness.key_accounts);
                 let (revisions, counts, evidence) = claude::settle_new_lines_counted(
-                    &tail_read.lines,
+                    tail_read.lines().map(|(line, _)| line),
                     &mut state.claude_ids,
                     &bucket,
                     |id| durable.get("claude", id),
@@ -956,7 +1011,12 @@ where
                 let mut model = state.codex_models.get(&file.key).cloned();
                 let (mut events, counts) = {
                     let totals = state.codex_totals.entry(file.key.clone()).or_default();
-                    codex::settle_session(&tail_read.lines, &mut model, totals, &mut state.requests)
+                    codex::settle_session(
+                        tail_read.lines().map(|(line, _)| line),
+                        &mut model,
+                        totals,
+                        &mut state.requests,
+                    )
                 };
                 if let Some(model) = model {
                     state.codex_models.insert(file.key.clone(), model);
@@ -975,8 +1035,8 @@ where
                 tallies[source].add_events(events, &bucket, &mut state, tz);
             }
             LogKind::ZCode => {
-                for (line, prefix) in tail_read.lines.iter().zip(tail_read.line_prefixes) {
-                    match zcode::parse_line_classified(line) {
+                for (line, prefix) in tail_read.lines() {
+                    match zcode::parse_line_classified(&line) {
                         Parsed::Usage(mut record) => {
                             record.event.history.key = history::fingerprint(&(&file.key, prefix));
                             record.event.history.file_alias = file
@@ -1030,6 +1090,26 @@ where
             });
             let provider = change.provider.as_deref().map(history::fingerprint);
             let db_state = state.opencode.get_mut(&dir_key).unwrap();
+            if durable.erased("opencode", &change.event.history.key) {
+                let observed = db_state
+                    .observations
+                    .get_mut(&change.id)
+                    .expect("scanned row");
+                observed.redact();
+                let empty = opencode::BookedMessage {
+                    provider: None,
+                    bucket: String::new(),
+                };
+                state.history_changes.push(Change::Evidence(
+                    "open-row",
+                    format!("{dir_key}/{}", change.id),
+                    serde_json::to_string(&(observed, &empty))
+                        .expect("redacted row is serializable"),
+                ));
+                db_state.booked.insert(change.id, empty);
+                tallies[opencode_index].counts.lines.duplicates += 1;
+                continue;
+            }
             let previous = db_state.booked.remove(&change.id);
             let bucket = previous
                 .as_ref()
@@ -1112,25 +1192,29 @@ where
     // ---- 合并额外目录的隔离结果 ----
     // 本机来源已处理的文件身份：额外目录里再遇到同一文件（把本机 home 又填成了
     // 额外目录等）不重复入账
-    let mut claimed: HashSet<(u64, u32)> = discovered
-        .iter()
-        .filter_map(|file| file.ident.strong())
-        .collect();
-    for result in extra_results {
+    let mut claimed = HashSet::new();
+    if !extra_results.is_empty() {
+        claimed.extend(discovered.iter().filter_map(|file| file.ident.strong()));
+    }
+    for mut result in extra_results {
         let index = result.source_index;
         let Some(tally) = tallies.get_mut(index) else {
             continue;
         };
-        let mut present_here: HashSet<String> = HashSet::new();
-        for file in &result.files {
+        let mut present_here = HashSet::new();
+        let mut failed = 0;
+        let mut partial = 0;
+        for file in &mut result.files {
+            failed += u32::from(file.scan.is_none());
+            partial += u32::from(file.scan.as_ref().is_some_and(|s| s.partial_tail > 0));
             // 同一文件已由本机来源扫过：不重复入账，其旧条目随清理一并去掉
             if let Some(strong) = file.ident.strong() {
                 if !claimed.insert(strong) {
                     continue;
                 }
             }
-            present_here.insert(file.key.clone());
-            let Some(scan) = &file.scan else {
+            present_here.insert(file.key.as_str());
+            let Some(scan) = file.scan.take() else {
                 continue;
             };
             state.files.insert(file.key.clone(), scan.cursor);
@@ -1140,45 +1224,28 @@ where
                     .insert(file.key.clone(), result.source_root.clone());
             }
             if let Some(model) = &scan.session_model {
-                state.kimi_models.insert(file.key.clone(), model.clone());
-            }
-            for (bucket, event) in &scan.usage {
-                tally.add_events([event.clone()], bucket, &mut state, tz);
-            }
-            for (bucket, sample) in &scan.steps {
                 state
-                    .buckets
-                    .entry(bucket.clone())
-                    .or_default()
-                    .add_step(sample.clone());
+                    .kimi_models
+                    .insert(file.key.clone(), history::safe_model(model).to_owned());
+            }
+            tally.add_wire(scan.usage, &mut state, tz);
+            for (bucket, sample) in scan.steps {
+                state.buckets.entry(bucket).or_default().add_step(sample);
             }
             merge_counts(tally, &scan.counts);
         }
         if let Some(source) = sources.get_mut(index) {
             source.files = present_here.len() as u32;
-            source.files_failed = result
-                .files
-                .iter()
-                .filter(|file| file.scan.is_none())
-                .count() as u32;
-            source.partial_tails = result
-                .files
-                .iter()
-                .filter_map(|file| file.scan.as_ref())
-                .filter(|scan| scan.partial_tail > 0)
-                .count() as u32;
+            source.files_failed = failed;
+            source.partial_tails = partial;
         }
         // 目录可达（扫到了 / 没有文件）才清理其前缀下消失的条目；不可达时原样保留。
         // 「本轮出现」取本机与额外两条通道的并集：额外目录可能与本机 home 重叠
         // （用户把本机 home 又填成了额外目录），同一个文件的本机游标不能被这条清理误删
         if !result.state.is_degraded() {
-            let mut present_union: HashSet<String> = present.clone();
-            present_union.extend(present_here.iter().cloned());
-            cleanup_missing(
-                &mut state,
-                std::slice::from_ref(&result.root),
-                &present_union,
-            );
+            cleanup_missing(&mut state, std::slice::from_ref(&result.root), |key| {
+                present.contains(key) || present_here.contains(key)
+            });
         }
     }
 
@@ -1199,8 +1266,10 @@ where
         .map(tail::path_key),
     );
     if !sources.iter().any(|s| s.state == SourceState::ReadError) {
-        cleanup_missing(&mut state, &scanned_roots, &present);
+        cleanup_missing(&mut state, &scanned_roots, |key| present.contains(key));
     }
+    drop((present, claimed));
+    drop(discovered);
 
     // 跨 harness 去重集按 保留窗口加时区余量裁剪（防状态膨胀；会话生命周期内足够兜住重复写）
     let dedup_cutoff = now_ms.saturating_sub(HARNESS_DEDUP_MS);
@@ -1288,18 +1357,24 @@ where
             .as_ref()
             == Some(guard)
     });
-    let result = if durable.ready() && login_unchanged {
-        history::commit(state_path, &mut state, today, tz)
+    let result = if login_unchanged {
+        durable
+            .writer(state_path)
+            .and_then(|db| history::commit(db, &mut state, &now_dt, &sources, tz))
     } else {
+        drop(durable);
         Err(rusqlite::Error::InvalidQuery)
     };
     match result {
         Ok(()) => {
-            let _ = save_state(state_path, &state);
+            if save_state(state_path, &state).is_err() {
+                tracing::warn!("Local usage cursors could not be saved");
+                status = ScanStatus::Partial;
+            }
         }
         Err(_) => {
             tracing::warn!("Local usage history could not be saved");
-            state = load_state(state_path);
+            state = history::verified_cache(state_path, today);
             for bucket in state.buckets.values_mut() {
                 bucket.prune(today);
                 bucket.prune_steps(now_ms);
@@ -1320,6 +1395,8 @@ where
         .iter()
         .map(|(key, agg)| (key.clone(), agg.finish(today, state.last_scan_at, now_ms)))
         .collect();
+    // The cache takes ownership of these allocations until the next scan.
+    sources.shrink_to_fit();
     let mut view = ScanView {
         machine_last_event_at,
         by_account,
@@ -1522,6 +1599,7 @@ where
         tally: &mut SourceTally,
     ) {
         let mut event = record.event;
+        event.model = history::safe_model(&event.model).to_owned();
         let attempt = if database {
             record.attempt
         } else {
@@ -1588,6 +1666,10 @@ where
             }
             if let Some(seen) = state.requests.get_mut(id) {
                 let old = state.zdb.booked.get(id);
+                if old.is_some_and(|b| b.entry.retired.is_some()) {
+                    tally.counts.lines.duplicates += 1;
+                    return;
+                }
                 let revised = database
                     && old.is_some_and(|o| {
                         o.entry.time != event.ts_ms
@@ -1675,6 +1757,7 @@ where
             |old| old.entry.bucket.clone(),
         );
         let entry = super::zcode_db::Entry {
+            retired: None,
             id: if database {
                 identity
             } else {

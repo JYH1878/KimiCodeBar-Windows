@@ -9,7 +9,7 @@
 
 A Windows system tray monitor for Kimi Code usage quotas. Sits quietly in the tray; one left-click shows your quota, and it turns red to warn you before you run out.
 
-Built with **Tauri 2 + Rust + React**: installer under 5 MB, ~10–20 MB RAM in daily use. **Bilingual UI (Chinese / English)** since v0.4.0.
+Built with **Tauri 2 + Rust + React**. Open **Usage statistics** to explore up to 90 days of local token usage and inspect calls by project or model. **Bilingual UI (Chinese / English)** since v0.4.0.
 
 > Community project, not an official Kimi product.
 >
@@ -49,7 +49,7 @@ Built with **Tauri 2 + Rust + React**: installer under 5 MB, ~10–20 MB RAM in 
 - **Auto update**: silently checks GitHub Releases; an update badge appears in the panel when a new version is available
 - **Global hotkey**: summon/dismiss the panel anywhere (e.g. `Ctrl+Shift+K`, record it by pressing the combo in Settings, off by default)
 - **CLI mode**: `kimicodebar.exe --status` prints quota JSON for scripts and CI (exit codes 0/1/2)
-- **Usage export**: one-click CSV/JSON export of your usage history for expense reports and reviews
+- **Usage statistics** Open a separate dashboard from the tray panel or Settings. Explore up to 90 days of tokens, rank projects and models, and export all filtered calls. Existing quota reports and session details remain available.
 - **Launch at login**: optional, one toggle in Settings
 
 ## Screenshots
@@ -83,7 +83,7 @@ Requirements: Windows 10 1809+ / Windows 11; WebView2 Runtime (preinstalled on W
 Copy the full SHA-256 digest beside the matching asset on the GitHub release page. Run this command in your download folder, substituting the ZIP filename for the portable edition.
 
 ```powershell
-Get-FileHash -LiteralPath .\KimiCodeBar_1.14.0_x64-setup.exe -Algorithm SHA256
+Get-FileHash -LiteralPath .\KimiCodeBar_1.15.0_x64-setup.exe -Algorithm SHA256
 ```
 
 Compare the 64 hexadecimal digits, ignoring case and the `sha256:` prefix. Authenticode code signing is pending SignPath approval — see [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md).
@@ -106,6 +106,29 @@ Compare the 64 hexadecimal digits, ignoring case and the `sha256:` prefix. Authe
 - **Check quota**: left-click the tray icon
 - **Manual refresh**: the refresh button on the panel, or tray right-click → Refresh
 - **Settings**: refresh interval, alert threshold, alert toggle, launch at login, global hotkey, language
+
+### Explore and manage local usage
+
+Select **Usage** in the tray panel or **Usage statistics** in Settings. The resizable window is created on demand, reused while open and destroyed on close. Refresh reads the deduplicated local SQLite ledger.
+
+- The default is the last 7 days. Today, 30 days and 90 days are also available. The period includes today in your local time zone and is compared with the preceding period of equal length. An unfinished day is marked in progress.
+- Combine project, agent, model, account and source filters. Select a ranking, a detail label or a date to drill down. Tab into a chart, use arrow keys to inspect days and press Enter to select one. **Reset filters** returns to the default view.
+- A short safe label and a fingerprint distinguish projects with the same name. Agent identifies a role or pseudonymous worker within a tool. Source identifies the tool that recorded the call. Unmatched accounts appear as unassigned.
+- Figures cover booked calls only. A dash means unknown. Missing logs, scan gaps, read failures, cleanup and incomplete attribution can leave gaps. Confirmed zero requires a readable source in the first 15 minutes of the day, no gaps over 15 minutes and no read failures. Today is covered through the last valid scan. Percentage change is omitted for incomplete coverage and zero baselines.
+
+| Source | How totals and caches are counted |
+|---|---|
+| Kimi Code | Add uncached input, output, cache reads and writes. Streaming speed samples do not add calls. |
+| Claude Code | Add the same four counters. Streaming fragments of one request use the maximum of each counter. |
+| Codex | Input includes cached reads and output includes reasoning. Add input and output only. Prefer per-turn data, then cumulative deltas. Cache writes are unknown. |
+| OpenCode | Add the four counters and separately reported reasoning. Completed messages are deduplicated and revised across copies. |
+| ZCode | Input includes cache reads and writes. Add input and output only. Matched database, rollout and SDK records count once. |
+
+Counters from different sources cannot be summed to reconstruct the overall total. Each counter shows how many calls reported it. The first scan after upgrading rechecks surviving logs. Unrecoverable fields stay unknown.
+
+**Export** saves all matching calls across every page to `%APPDATA%\KimiCodeBar\exports\`. Times are Unix milliseconds. CSV uses UTF-8 with a BOM and empty cells for unknown values. JSON uses `null`. Refresh before exporting if the ledger has changed.
+
+**History** keeps records forever by default. After you explicitly enable a 30, 90, 180 or 365 day period, the next scan clears older calls for all accounts, including unassigned calls. Today is day one. For manual cleanup, select a separate account scope and date range, review the preview and confirm. Cleanup is irreversible. Source logs, quota history, prior exports and backups remain intact. Switching back to permanent retention cannot restore cleared data. See the [privacy policy](PRIVACY.md).
 
 ### CLI mode
 

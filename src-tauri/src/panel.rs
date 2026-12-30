@@ -1,6 +1,9 @@
+mod pacing;
+
 use std::sync::atomic::{AtomicU64, Ordering};
 use tauri::{
-    AppHandle, LogicalSize, Manager, PhysicalPosition, PhysicalSize, Position, Size, WebviewWindow,
+    AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, PhysicalSize, Position, Size,
+    WebviewWindow,
 };
 
 /// 面板边缘与托盘图标 / 屏幕边缘之间保留的间距（物理像素）。
@@ -16,8 +19,7 @@ const MIN_PANEL_HEIGHT: f64 = 200.0;
 /// 内容驱动的高度缓动动画时长 / 帧间隔（开窗前的 fit 不动画，见 fit 的 animate 参数）。
 /// 帧间隔 4ms（60 次 set_size/250ms，与 240Hz 高分屏刷新率对齐；2026-09-08 领导实机对比
 /// 瞬时/30Hz/68Hz/100 次各档后拍板 60 次档——100 次档无可见增益且排版调用多 67%）：
-/// tokio sleep 在 Windows 被定时器精度（~15.6ms）限到 ~68Hz（实测 13 步/188ms），
-/// 故帧 pacing 用自旋等绝对时刻表——自旋总量 4ms×~60 次/动画、仅沉降/静息收矮触发
+/// 每段动画按原绝对时刻表等待。支持高精度定时器时只在最后一小段忙等。
 const RESIZE_ANIM_MS: u64 = 250;
 const RESIZE_FRAME_MS: u64 = 4;
 /// 高度动画序号（单调递增）：新动画顶掉进行中的旧动画（可中断，从实时高度起步）
@@ -170,13 +172,26 @@ fn clear_anim_target_if_mine(target_h: f64) {
     }
 }
 
+/// 显隐变化只触发主面板重新读取原生可见性。事件不携带可能过期的状态。
+pub fn show_main(window: &WebviewWindow) -> tauri::Result<()> {
+    window.show()?;
+    let _ = window.emit_to("main", "panel-visibility", ());
+    Ok(())
+}
+
+pub fn hide_main(window: &WebviewWindow) -> tauri::Result<()> {
+    window.hide()?;
+    let _ = window.emit_to("main", "panel-visibility", ());
+    Ok(())
+}
+
 /// 左键点击托盘图标：切换主面板显隐；显示前先定位到托盘图标上方。
 pub fn toggle_panel(app: &AppHandle, tray: TrayRect) {
     let Some(window) = app.get_webview_window("main") else {
         return;
     };
     if window.is_visible().unwrap_or(false) {
-        let _ = window.hide();
+        let _ = hide_main(&window);
     } else {
         show_panel(app, tray);
     }
@@ -190,7 +205,7 @@ pub fn show_panel(app: &AppHandle, tray: TrayRect) {
     // 开窗前校准必须瞬时（面板一出现就是对的尺寸，不播动画）
     fit_panel_to_screen(app, &window, tray, false);
     position_panel(app, &window, tray);
-    let _ = window.show();
+    let _ = show_main(&window);
     let _ = window.set_focus();
 }
 
@@ -259,7 +274,7 @@ fn fit_panel_to_screen(app: &AppHandle, window: &WebviewWindow, tray: TrayRect, 
     animate_height_to(app, window, tray, conf.width, target_h);
 }
 
-/// 把窗口高度从当前实时值缓动到目标值（ease-out cubic 250ms @ 30Hz，底边锚定每帧重定位）。
+/// 把窗口高度从当前实时值缓动到目标值（ease-out cubic 250ms，底边锚定每帧重定位）。
 /// 新的调用顶掉进行中的动画（序号失效即退出，下一次从实时高度重新起步，可中断）；
 /// 与在播目标差 < 4 逻辑 px 的新目标被防抖忽略（不顶号、不重启，吸收测高抖动）；
 /// 面板中途被隐藏则让出（下次 show 时 fit 会一次性校准）。
@@ -305,9 +320,11 @@ fn animate_height_to(
     // 宽度恒定（conf 逻辑宽不变）：物理宽启动时算一次，帧内复用
     let win_w = frame_height_px(width, scale) as i32;
     tauri::async_runtime::spawn(async move {
+        let pace = pacing::FrameWait::new();
         let start = std::time::Instant::now();
         let frame = std::time::Duration::from_millis(RESIZE_FRAME_MS);
         let mut next_frame = start + frame; // 绝对时刻表（防逐帧漂移）
+        let mut applied = None;
         loop {
             if RESIZE_ANIM_SEQ.load(Ordering::SeqCst) != seq || !win.is_visible().unwrap_or(false) {
                 clear_anim_target_if_mine(target_h);
@@ -325,17 +342,19 @@ fn animate_height_to(
                 clear_anim_target_if_mine(target_h);
                 return;
             }
-            let _ = win.set_size(Size::Physical(PhysicalSize::new(win_w as u32, h_px)));
-            let _ = win.set_position(Position::Physical(PhysicalPosition::new(x, y)));
+            // 仍在每帧检查可见性、取消和锚点。慢帧追赶或接近终点时，
+            // 连续相同的物理矩形无需再次触发窗口重绘。末帧始终校准。
+            let rect = (h_px, x, y);
+            if applied != Some(rect) || t >= 1.0 {
+                let resized = win.set_size(Size::Physical(PhysicalSize::new(win_w as u32, h_px)));
+                let moved = win.set_position(Position::Physical(PhysicalPosition::new(x, y)));
+                applied = (resized.is_ok() && moved.is_ok()).then_some(rect);
+            }
             if t >= 1.0 {
                 clear_anim_target_if_mine(target_h);
                 break;
             }
-            // 自旋等下一帧时刻（绝对时刻表防漂移）：tokio sleep 被 Windows 定时器精度
-            // （~15.6ms）限到 ~68Hz 拉不满 240Hz；自旋总量 4ms×~60 次/动画，开销可忽略
-            while std::time::Instant::now() < next_frame {
-                std::hint::spin_loop();
-            }
+            pace.until(next_frame);
             next_frame += frame;
         }
     });
@@ -375,7 +394,7 @@ pub fn show_panel_for_second_instance(app: &AppHandle) {
         Some(tray) => show_panel(app, tray),
         None => {
             if let Some(window) = app.get_webview_window("main") {
-                let _ = window.show();
+                let _ = show_main(&window);
                 let _ = window.set_focus();
             }
         }

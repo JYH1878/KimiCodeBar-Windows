@@ -9,10 +9,18 @@
 
 #[cfg(test)]
 mod contract_fixtures;
+#[cfg(test)]
+mod history_buffer_tests;
 #[cfg(all(test, feature = "native-probe"))]
 mod native_probe_tests;
+mod packed_rows;
+#[cfg(test)]
+mod panel_update_tests;
 pub(crate) mod quota_view;
 pub(crate) mod refresh;
+#[cfg(test)]
+mod startup_tests;
+pub(crate) mod statistics;
 pub(crate) mod zcode;
 
 use std::collections::HashMap;
@@ -346,6 +354,51 @@ pub struct PanelState {
     pub accounts: Vec<AccountPanel>,
 }
 
+/// A refresh has two delivery paths (event and command return). Stamp the
+/// snapshot once under the state lock so a delayed path cannot win a race.
+/// A recovery-only notice changes the display but not the usage data.
+#[derive(Clone, Serialize)]
+pub struct PanelUpdate {
+    revision: u64,
+    usage_revision: u64,
+    #[serde(flatten)]
+    panel: PanelState,
+}
+
+#[derive(Default)]
+struct PanelSequence {
+    revision: u64,
+    usage_revision: u64,
+}
+
+impl PanelSequence {
+    fn next(&mut self, panel: PanelState, refresh_usage: bool) -> PanelUpdate {
+        self.revision += 1;
+        if refresh_usage && !panel.loading {
+            self.usage_revision = self.revision;
+        }
+        PanelUpdate {
+            revision: self.revision,
+            usage_revision: self.usage_revision,
+            panel,
+        }
+    }
+}
+
+impl PanelUpdate {
+    fn capture(inner: &mut Inner, refresh_usage: bool) -> Self {
+        let panel = assemble_panel_state(inner);
+        inner.sequence.next(panel, refresh_usage)
+    }
+}
+
+impl std::ops::Deref for PanelUpdate {
+    type Target = PanelState;
+    fn deref(&self) -> &PanelState {
+        &self.panel
+    }
+}
+
 /// 进程内共享状态（`.manage(AppState::new())`，启动时从各账号 cache-<id>.json 预热）
 pub struct AppState {
     inner: Mutex<Inner>,
@@ -360,8 +413,61 @@ pub struct AppState {
 #[derive(Default)]
 struct Inner {
     loading: bool,
+    sequence: PanelSequence,
+    // A cache read and the first tick can reach the refresh lock in
+    // either order. Retain only a one-shot revision, never credentials.
+    startup_read: Option<u64>,
+    // The refresh lock allows one round at a time. Remember only the
+    // identities invalidated during that round, never credential material.
+    invalidated: Vec<String>,
     /// 每账号运行时快照（按账号 id 索引；顺序无关，展示顺序由 settings.accounts 决定）
     accounts: HashMap<String, AccountRuntime>,
+}
+
+impl Inner {
+    fn invalidate_refresh(&mut self, id: &str) {
+        self.startup_read = None;
+        if self.loading && !self.invalidated.iter().any(|changed| changed == id) {
+            self.invalidated.push(id.to_owned());
+        }
+    }
+
+    fn read_panel(&mut self, panel: PanelState) -> PanelUpdate {
+        let initial = self.sequence.usage_revision == 0
+            && self.invalidated.is_empty()
+            && panel.accounts.iter().any(|account| account.credential);
+        let reply = self.sequence.next(panel, false);
+        self.startup_read = initial.then_some(reply.revision);
+        reply
+    }
+
+    fn joined_startup(
+        &mut self,
+        revision: u64,
+        assemble: impl FnOnce(&Self) -> PanelState,
+    ) -> Option<PanelUpdate> {
+        if self.startup_read != Some(revision) || self.loading {
+            return None;
+        }
+        // If the panel wins the lock, its own round will start next. The
+        // first timer tick can then join it without stealing a reply.
+        self.startup_read = None;
+        if self.sequence.usage_revision <= revision {
+            return None;
+        }
+        let panel = assemble(self);
+        if panel.accounts.is_empty()
+            || panel.accounts.iter().any(|a| {
+                !a.credential
+                    || a.quota_fetch != QuotaFetchStatus::Live
+                    || a.error.is_some()
+                    || a.monthly_error.is_some()
+            })
+        {
+            return None;
+        }
+        Some(self.sequence.next(panel, false))
+    }
 }
 
 /// 单账号的运行时快照（启动时由 cache-<id>.json 预热）
@@ -454,8 +560,8 @@ impl AppState {
         }
         Self {
             inner: Mutex::new(Inner {
-                loading: false,
                 accounts,
+                ..Default::default()
             }),
             device_login: Mutex::new(DeviceLoginInner::default()),
             refresh_lock: tokio::sync::Mutex::new(()),
@@ -488,6 +594,66 @@ impl AppState {
         assemble_panel_state(&inner)
     }
 
+    pub(crate) fn panel_update(&self, refresh_usage: bool) -> PanelUpdate {
+        let mut inner = self.inner.lock().unwrap();
+        if refresh_usage {
+            // An account or credential edit supersedes the boot snapshot.
+            inner.startup_read = None;
+        }
+        PanelUpdate::capture(&mut inner, refresh_usage)
+    }
+
+    // With a warm WebView the panel can begin an automatic refresh
+    // before setup starts the first timer tick. It still has to obtain a
+    // fresh result for every account that the timer would have checked.
+    pub(crate) async fn first_tick(&self, started_at: i64) -> Option<PanelUpdate> {
+        self.first_tick_with(started_at, assemble_panel_state).await
+    }
+
+    async fn first_tick_with(
+        &self,
+        started_at: i64,
+        assemble: impl FnOnce(&Inner) -> PanelState,
+    ) -> Option<PanelUpdate> {
+        let revision = {
+            let mut inner = self.inner.lock().unwrap();
+            if !inner.loading
+                || inner.sequence.usage_revision != 0
+                || inner.startup_read.is_some()
+                || !inner.invalidated.is_empty()
+            {
+                return None;
+            }
+            let revision = inner.sequence.revision;
+            inner.startup_read = Some(revision);
+            revision
+        };
+        self.wait_for_startup(revision, assemble)
+            .await
+            .filter(|panel| {
+                panel
+                    .accounts
+                    .iter()
+                    .all(|a| a.fetched_at.is_some_and(|at| at >= started_at))
+            })
+    }
+
+    async fn wait_for_startup(
+        &self,
+        revision: u64,
+        assemble: impl FnOnce(&Inner) -> PanelState,
+    ) -> Option<PanelUpdate> {
+        let _permit = self.refresh_lock.lock().await;
+        self.inner
+            .lock()
+            .unwrap()
+            .joined_startup(revision, assemble)
+    }
+
+    fn invalidate_refresh(&self, id: &str) {
+        self.inner.lock().unwrap().invalidate_refresh(id);
+    }
+
     /// 删除账号后收敛内存态：移除该账号的运行时快照（无残留）
     pub(crate) fn update_recovery<T>(
         &self,
@@ -511,7 +677,9 @@ impl AppState {
     }
 
     pub fn remove_account_runtime(&self, account_id: &str) {
-        self.inner.lock().unwrap().accounts.remove(account_id);
+        let mut inner = self.inner.lock().unwrap();
+        inner.invalidate_refresh(account_id);
+        inner.accounts.remove(account_id);
     }
 
     /// 主动清除该账号的月度展示（clear_web_token 专用）：内存数据、过期提示与
@@ -566,11 +734,12 @@ impl AppState {
     /// 不发网络请求、不触发扫描
     pub fn data_health(&self) -> DataHealth {
         let settings = storage::load_settings().unwrap_or_default();
-        let inner = self.inner.lock().unwrap();
-        data_health_with(
-            &inner,
+        let local = kimicodebar::local_usage::health();
+        let snapshot = health_inputs(&self.inner.lock().unwrap(), &settings);
+        finish_health(
+            snapshot,
             &settings,
-            kimicodebar::local_usage::health(),
+            local,
             now_unix(),
             &credential_configured,
         )
@@ -614,13 +783,7 @@ fn credential_configured(account: &Account, kind: CredentialKind) -> bool {
 /// 健康快照组装实现（凭证是否已配置入参化，纯函数便于单测）：
 /// 每个账号按能力表列出适用来源；逐来源给出上次成功时间 / 失败类别 / 鉴权是否过期。
 /// 「上次成功」只认真正的数据：DeepSeek 账号的空配额占位不算，改看余额时间
-fn data_health_with(
-    inner: &Inner,
-    settings: &storage::Settings,
-    local: kimicodebar::local_usage::ScanHealth,
-    now: i64,
-    credential: &dyn Fn(&Account, CredentialKind) -> bool,
-) -> DataHealth {
+fn health_inputs(inner: &Inner, settings: &storage::Settings) -> (bool, Vec<AccountInput>) {
     let accounts = settings
         .accounts
         .iter()
@@ -635,7 +798,7 @@ fn data_health_with(
                 account_name: account.name.clone(),
                 provider,
                 quota: SourceInput {
-                    configured: credential(account, CredentialKind::Quota),
+                    configured: false,
                     has_data: quota.is_some() || balance.is_some(),
                     last_success_at: quota
                         .filter(|(q, _)| !quota_is_placeholder(q))
@@ -646,7 +809,7 @@ fn data_health_with(
                 },
                 // 没有月度来源的提供商不列这一项
                 monthly: provider.caps().monthly.then(|| SourceInput {
-                    configured: credential(account, CredentialKind::Web),
+                    configured: false,
                     has_data: monthly.is_some(),
                     last_success_at: runtime.and_then(|rt| rt.monthly_fetched_at),
                     error: runtime.and_then(|rt| rt.monthly_error_category),
@@ -655,6 +818,24 @@ fn data_health_with(
             }
         })
         .collect();
+    (inner.loading, accounts)
+}
+
+// Only the small health projection crosses the lock boundary. Credential
+// storage and the cold scan-state read may block independently of refresh.
+fn finish_health(
+    (loading, mut accounts): (bool, Vec<AccountInput>),
+    settings: &storage::Settings,
+    local: kimicodebar::local_usage::ScanHealth,
+    now: i64,
+    credential: &dyn Fn(&Account, CredentialKind) -> bool,
+) -> DataHealth {
+    for (input, account) in accounts.iter_mut().zip(&settings.accounts) {
+        input.quota.configured = credential(account, CredentialKind::Quota);
+        if let Some(monthly) = &mut input.monthly {
+            monthly.configured = credential(account, CredentialKind::Web);
+        }
+    }
     let remote_fresh_secs = i64::try_from(settings.refresh_interval_secs()).unwrap_or(i64::MAX);
     // 本地来源的周期：扫描由每次刷新顺带触发，且不快于 180 秒节流
     let local_fresh_secs = kimicodebar::local_usage::SCAN_THROTTLE_SECS.max(remote_fresh_secs);
@@ -664,7 +845,24 @@ fn data_health_with(
         now,
         remote_fresh_secs,
         local_fresh_secs,
-        inner.loading,
+        loading,
+    )
+}
+
+#[cfg(test)]
+fn data_health_with(
+    inner: &Inner,
+    settings: &storage::Settings,
+    local: kimicodebar::local_usage::ScanHealth,
+    now: i64,
+    credential: &dyn Fn(&Account, CredentialKind) -> bool,
+) -> DataHealth {
+    finish_health(
+        health_inputs(inner, settings),
+        settings,
+        local,
+        now,
+        credential,
     )
 }
 
@@ -673,8 +871,8 @@ fn data_health_with(
 pub fn refresh_if_stale(app: &AppHandle) {
     let stale = {
         let state = app.state::<AppState>();
-        let inner = state.inner.lock().unwrap();
         let settings = storage::load_settings().unwrap_or_default();
+        let inner = state.inner.lock().unwrap();
         !settings.accounts.is_empty()
             && settings.accounts.iter().any(|account| {
                 // Kimi 看配额时间，DeepSeek 看余额时间；两者皆无视为无缓存
@@ -724,9 +922,31 @@ fn check_update_if_stale(app: &AppHandle) {
     });
 }
 
+// Only the initial cache reply can carry a pending reservation. Keep
+// the hot event payload unchanged and report the true loading flag.
+#[derive(Serialize)]
+pub struct CacheReply {
+    #[serde(flatten)]
+    update: PanelUpdate,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    startup_pending: bool,
+}
+
+impl CacheReply {
+    fn read(inner: &mut Inner, panel: PanelState) -> Self {
+        let update = inner.read_panel(panel);
+        Self {
+            startup_pending: !update.loading && inner.startup_read.is_some(),
+            update,
+        }
+    }
+}
+
 #[tauri::command]
-pub fn get_panel_state(state: State<'_, AppState>) -> PanelState {
-    state.snapshot()
+pub fn get_panel_state(state: State<'_, AppState>) -> CacheReply {
+    let mut inner = state.inner.lock().unwrap();
+    let panel = assemble_panel_state(&inner);
+    CacheReply::read(&mut inner, panel)
 }
 
 /// 「数据来源与健康状态」快照（设置页用；契约见 src/types.ts 的 DataHealth）。
@@ -762,8 +982,13 @@ pub fn set_panel_content_height(app: AppHandle, height: f64, animate: bool) {
 /// 用量趋势历史（按账号；本地累积的成功刷新采样，纯事实不预测）：
 /// load 后按 t 升序返回；无历史或文件损坏为空数组
 #[tauri::command]
-pub fn get_usage_history(account_id: String) -> Vec<history::HistoryPoint> {
-    history::HistoryStore::load(&account_id).into_points()
+pub fn get_usage_history(
+    account_id: String,
+    format: Option<String>,
+) -> Result<tauri::ipc::Response, String> {
+    packed_rows::load(&account_id, format.as_deref())
+        .map(tauri::ipc::Response::new)
+        .map_err(|e| e.to_string())
 }
 
 /// 首次扫描期间只读已提交的账本，不排队等待扫描锁。
@@ -780,11 +1005,20 @@ pub async fn get_local_usage_preview(
 /// 取该账号的桶；无桶（从未归属到消耗）给默认空统计，last_scan_at 照填。
 /// 增量扫描 + 180s 节流在 local_usage::scan 内部生效
 #[tauri::command]
-pub async fn get_local_usage(account_id: String) -> kimicodebar::local_usage::LocalUsageStats {
+pub async fn get_local_usage(
+    app: AppHandle,
+    account_id: String,
+) -> kimicodebar::local_usage::LocalUsageStats {
     // 首次全扫可能读几十 MB jsonl，放阻塞线程池，不占 async runtime worker
-    tokio::task::spawn_blocking(move || kimicodebar::local_usage::scan().for_account(&account_id))
-        .await
-        .unwrap_or_default()
+    let stats = tokio::task::spawn_blocking(move || {
+        kimicodebar::local_usage::scan_for_account(&account_id)
+    })
+    .await
+    .unwrap_or_default();
+    if !total_silence() {
+        refresh::publish_automatic_cleanup(&app);
+    }
+    stats
 }
 
 #[tauri::command]
@@ -796,7 +1030,13 @@ pub async fn get_recent_usage(
 }
 
 #[tauri::command]
-pub async fn refresh_now(app: AppHandle) -> PanelState {
+pub async fn refresh_now(app: AppHandle, startup_revision: Option<u64>) -> PanelUpdate {
+    if let Some(revision) = startup_revision {
+        let state = app.state::<AppState>();
+        if let Some(update) = state.wait_for_startup(revision, assemble_panel_state).await {
+            return update;
+        }
+    }
     do_refresh(&app).await
 }
 
@@ -923,7 +1163,7 @@ pub fn show_settings_window(app: &AppHandle, caller: &str) {
     let Some(window) = app.get_webview_window("settings") else {
         return;
     };
-    ensure_settings_window_onscreen(app, &window);
+    ensure_window_onscreen(app, &window);
     tracing::info!("window.show+set_focus 调用，caller={caller}");
     let _ = window.show();
     let _ = window.set_focus();
@@ -942,9 +1182,9 @@ fn monitor_work_area(m: &tauri::Monitor) -> PhysRect {
 /// 位置校正执行：读 outer_position/outer_size 与各显示器 work_area（同为物理像素），
 /// 校正用 Position::Physical 直写（单位一致，不走逻辑换算）。读不到位置/尺寸时跳过
 /// 校正只记 warn，不阻断 show
-fn ensure_settings_window_onscreen(app: &AppHandle, window: &WebviewWindow) {
+fn ensure_window_onscreen(app: &AppHandle, window: &WebviewWindow) {
     let (Ok(pos), Ok(size)) = (window.outer_position(), window.outer_size()) else {
-        tracing::warn!("读取设置窗口位置/尺寸失败，跳过位置校正");
+        tracing::warn!("读取窗口位置/尺寸失败，跳过位置校正");
         return;
     };
     let work_areas: Vec<PhysRect> = app
@@ -962,7 +1202,7 @@ fn ensure_settings_window_onscreen(app: &AppHandle, window: &WebviewWindow) {
     let win = (pos.x, pos.y, size.width as i32, size.height as i32);
     if let Some((x, y)) = corrected_window_position(win, &work_areas, primary) {
         let _ = window.set_position(tauri::Position::Physical(PhysicalPosition::new(x, y)));
-        tracing::info!("设置窗口位置无效（离屏/越界，原 {win:?}），已移回主屏工作区 ({x},{y})");
+        tracing::info!("窗口位置无效（离屏/越界，原 {win:?}），已移回主屏工作区 ({x},{y})");
     }
 }
 
@@ -1102,13 +1342,28 @@ pub fn resume_global_hotkey(app: AppHandle) {
     }
 }
 
+// The same file name can refer to new bytes. This pulse belongs only to
+// the successful upload event, never to the settings file or later saves.
+#[derive(Clone, Serialize)]
+struct BackgroundUpload {
+    #[serde(flatten)]
+    settings: AppSettings,
+    background_replaced: bool,
+}
+
 /// 保存面板背景图片（base64 静态图）：后端嗅探校验格式与大小后写入配置目录，
 /// 成功后广播 settings-changed，面板即时换背景
 #[tauri::command]
 pub fn set_background_image(app: AppHandle, data_base64: String) -> Result<(), String> {
     kimicodebar::background::set_base64(&data_base64)?;
     let settings = storage::load_settings().unwrap_or_default();
-    let _ = app.emit("settings-changed", AppSettings::from(settings));
+    let _ = app.emit(
+        "settings-changed",
+        BackgroundUpload {
+            settings: AppSettings::from(settings),
+            background_replaced: true,
+        },
+    );
     Ok(())
 }
 
@@ -1249,8 +1504,12 @@ pub fn set_account_login_method(
     let Some(account) = settings.accounts.iter_mut().find(|a| a.id == account_id) else {
         return Err("账号不存在".to_string());
     };
+    let changed = account.login_method != method;
     account.login_method = method;
     storage::save_settings(&settings)?;
+    if changed {
+        app.state::<AppState>().invalidate_refresh(&account_id);
+    }
     emit_snapshot(&app);
     Ok(())
 }
@@ -1301,10 +1560,15 @@ pub fn set_account_glm_team(
     if !account.is_glm() {
         return Err("团队套餐仅 GLM 账号支持".to_string());
     }
+    let changed = account.glm_team != team
+        || (team && (account.glm_org != org || account.glm_project != project));
     account.glm_team = team;
     account.glm_org = org;
     account.glm_project = project;
     storage::save_settings(&settings)?;
+    if changed {
+        app.state::<AppState>().invalidate_refresh(&account_id);
+    }
     emit_snapshot(&app);
     Ok(())
 }
@@ -1314,7 +1578,7 @@ pub fn set_account_glm_team(
 // ---------------------------------------------------------------------------
 
 #[tauri::command]
-pub fn set_api_key(account_id: String, key: String) -> Result<(), String> {
+pub fn set_api_key(app: AppHandle, account_id: String, key: String) -> Result<(), String> {
     let settings = storage::load_settings().unwrap_or_default();
     let Some(account) = settings.account(&account_id) else {
         return Err("账号不存在".to_string());
@@ -1328,6 +1592,9 @@ pub fn set_api_key(account_id: String, key: String) -> Result<(), String> {
         validate_api_key(&key)?
     };
     creds::save_api_key(&account_id, key).map_err(|e| e.to_string())?;
+    if account.login_method.as_deref() != Some("oauth") {
+        app.state::<AppState>().invalidate_refresh(&account_id);
+    }
     // 只记"已配置"，严禁记录 Key 本身
     tracing::info!("API Key 已配置（账号 {account_id}）");
     Ok(())
@@ -1337,7 +1604,19 @@ pub fn set_api_key(account_id: String, key: String) -> Result<(), String> {
 pub fn clear_api_key(app: AppHandle, account_id: String) -> Result<(), String> {
     creds::clear_api_key(&account_id).map_err(|e| e.to_string())?;
     tracing::info!("API Key 已清除（账号 {account_id}）");
-    emit_snapshot(&app);
+    let state = app.state::<AppState>();
+    let panel = {
+        let mut inner = state.inner.lock().unwrap();
+        let panel = PanelUpdate::capture(&mut inner, true);
+        // Clearing an unused key must not discard a live OAuth result.
+        if panel.accounts.iter().any(|a| {
+            a.account.id == account_id && a.account.login_method.as_deref() != Some("oauth")
+        }) {
+            inner.invalidate_refresh(&account_id);
+        }
+        panel
+    };
+    broadcast_snapshot(&app, &panel);
     Ok(())
 }
 
@@ -1591,6 +1870,9 @@ pub fn oauth_logout(app: AppHandle, account_id: String) {
     // 该账号以 oauth 登录：回退为未显式选择（自动优先 api_key）
     let mut settings = storage::load_settings().unwrap_or_default();
     if let Some(account) = settings.accounts.iter_mut().find(|a| a.id == account_id) {
+        if account.login_method.as_deref() != Some("api_key") {
+            app.state::<AppState>().invalidate_refresh(&account_id);
+        }
         if account.login_method.as_deref() == Some("oauth") {
             account.login_method = None;
             if let Err(e) = storage::save_settings(&settings) {
@@ -1649,10 +1931,14 @@ pub fn export_usage_report(app: AppHandle) -> Result<String, String> {
 
 /// 把当前内存态广播给前端（账号/凭证变更后调用，面板页即时收敛）
 fn emit_snapshot(app: &AppHandle) {
-    let panel = app.state::<AppState>().snapshot();
-    let _ = app.emit("quota-updated", &panel);
+    let panel = app.state::<AppState>().panel_update(true);
+    broadcast_snapshot(app, &panel);
+}
+
+fn broadcast_snapshot(app: &AppHandle, panel: &PanelUpdate) {
+    let _ = app.emit("quota-updated", panel);
     // 悬浮球展示数据同步（账号增删改名后球上的账号名/数据跟着收敛）
-    crate::widget::emit_widget_state(app, &panel);
+    crate::widget::emit_widget_state(app, panel);
 }
 
 /// Kimi Code API Key 前缀（与开放平台 sk- 不通用）
@@ -1732,6 +2018,7 @@ async fn run_device_login(
                 match account_id {
                     Some(account_id) => match oauth::save_credentials(&account_id, &credentials) {
                         Ok(()) => {
+                            app.state::<AppState>().invalidate_refresh(&account_id);
                             // 该账号登录方式切到 oauth 并落盘，数据链路随即生效
                             let mut settings = storage::load_settings().unwrap_or_default();
                             if let Some(account) =

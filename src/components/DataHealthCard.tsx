@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { UsageHistory } from "./UsageHistory";
-import type { DataHealth } from "../types";
+import type { DataHealth, PanelState } from "../types";
 import { openSettings } from "../ipc";
 import {
   getDataHealth,
@@ -61,6 +61,7 @@ export function DataHealthCard({ open, onToggle, onZcode }: {
 }) {
   const { t, i18n } = useTranslation();
   const [historyOpen, setHistoryOpen] = useState(false);
+  const [historyRevision, setHistoryRevision] = useState(0);
   const [health, setHealth] = useState<DataHealth | null>(null);
   const historyBytes = health?.history_bytes ?? null;
   const historyUnit = historyBytes !== null && historyBytes >= 1024 ** 3 ? ["GB", 3] as const
@@ -72,6 +73,8 @@ export function DataHealthCard({ open, onToggle, onZcode }: {
   // 单调递增请求序号：只有最新一次 getDataHealth 允许写回状态；
   // 乱序返回的旧成功 / 旧失败、折叠或重开前的在途请求一律丢弃
   const requestSeq = useRef(0);
+  const lifetime = useRef(0);
+  const lastRevision = useRef(0);
   const load = useCallback(async () => {
     const seq = ++requestSeq.current;
     try {
@@ -85,35 +88,52 @@ export function DataHealthCard({ open, onToggle, onZcode }: {
     }
   }, []);
 
+  const receive = useCallback((panel: PanelState) => {
+    const revision = panel.revision;
+    if (revision === undefined) return load();
+    if (revision <= lastRevision.current) return;
+    lastRevision.current = revision;
+    if (!panel.loading) return load();
+    // A burst delivered in one turn can only display its newest progress.
+    // A later turn must still update immediately, even during a slow refresh.
+    const seq = requestSeq.current;
+    queueMicrotask(() => {
+      if (seq === requestSeq.current && revision === lastRevision.current) void load();
+    });
+  }, [load]);
+
   // 展开才拉取（健康快照要读凭证管理器）；折叠时退订并作废在途请求，不在后台空转
   useEffect(() => {
     if (!open) {
-      requestSeq.current += 1;
+      setRefreshing(false);
       return;
     }
     void load();
-    const unlistenQuota = onQuotaUpdated(() => void load());
-    const unlistenScan = onLocalUsageUpdated(() => void load());
+    const unlistenQuota = onQuotaUpdated(receive);
+    const unlistenScan = onLocalUsageUpdated(() => void load(), () => setHistoryRevision((previous) => previous + 1));
     const unlistenSettings = onSettingsChanged(() => void load());
     return () => {
+      requestSeq.current += 1;
+      lifetime.current += 1;
       unlistenQuota();
       unlistenScan();
       unlistenSettings();
     };
-  }, [open, load]);
+  }, [open, load, receive]);
 
   const doRefresh = useCallback(async () => {
+    const current = lifetime.current;
     setRefreshing(true);
     try {
       // refresh_now 返回时远端结果已提交；本地补扫随后完成并广播 local-usage-updated
-      await refreshNow();
-      await load();
+      const panel = await refreshNow();
+      if (current === lifetime.current) await receive(panel);
     } catch (e) {
-      setError(String(e));
+      if (current === lifetime.current) setError(String(e));
     } finally {
-      setRefreshing(false);
+      if (current === lifetime.current) setRefreshing(false);
     }
-  }, [load]);
+  }, [receive]);
 
   const overall = health === null ? null : overallView(health, t);
   const now = health === null ? 0 : health.now;
@@ -242,7 +262,9 @@ export function DataHealthCard({ open, onToggle, onZcode }: {
                     </div>
                     <p className="hint-muted">{t("usageHistory.sizeHint")}</p>
                   </div>
-                  {historyOpen && <UsageHistory accounts={health.accounts.map((entry) => ({ id: entry.account_id, name: entry.account_name }))} />}
+                  {historyOpen && <UsageHistory
+                    key={JSON.stringify([historyRevision, health.accounts.map((entry) => entry.account_id)])}
+                    accounts={health.accounts.map((entry) => ({ id: entry.account_id, name: entry.account_name }))} />}
 
                   {/* 未归属 Token：解析成功但对不上任何账号的记录 */}
                   {unassigned !== null && (

@@ -6,7 +6,7 @@
 
 import { useEffect } from "react";
 import type { ThemeMode } from "./types";
-import { getSettings, onSettingsChanged } from "./ipc";
+import { getInitialSettings, onSettingsChanged } from "./ipc";
 
 /** 系统明暗查询（媒体查询对象复用，避免重复创建） */
 const LIGHT_MQ = window.matchMedia("(prefers-color-scheme: light)");
@@ -45,7 +45,7 @@ export function useTheme(): void {
     const applyInitialTheme = (mode: ThemeMode | null | undefined) => {
       if (alive && themeRevision === initialRevision) renderTheme(mode);
     };
-    getSettings()
+    getInitialSettings()
       .then((s) => applyInitialTheme(s.theme))
       .catch(() => applyInitialTheme(null));
     const unlisten = onSettingsChanged((s) => {

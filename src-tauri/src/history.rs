@@ -65,6 +65,29 @@ pub struct HistoryStore {
     points: Vec<HistoryPoint>,
 }
 
+/// 直接按调用方的行类型解码。同秒采样保留磁盘顺序，损坏文件整份作废。
+/// 返回已清空的输入缓冲区，命令回复可以复用它，普通读取直接丢弃。
+pub fn read_sorted<T: serde::de::DeserializeOwned>(
+    account_id: &str,
+    timestamp: fn(&T) -> i64,
+) -> (Vec<T>, Vec<u8>) {
+    #[derive(Deserialize)]
+    struct FileRows<T> {
+        points: Vec<T>,
+    }
+
+    let Ok(text) = std::fs::read_to_string(history_file_path(account_id)) else {
+        return Default::default();
+    };
+    let Ok(mut file) = serde_json::from_str::<FileRows<T>>(&text) else {
+        return Default::default();
+    };
+    file.points.sort_by_key(timestamp);
+    let mut buffer = text.into_bytes();
+    buffer.clear();
+    (file.points, buffer)
+}
+
 impl HistoryStore {
     /// 空存储
     pub fn new() -> Self {
@@ -113,28 +136,20 @@ impl HistoryStore {
     /// 读取该账号的历史（history-<id>.json）：文件不存在、损坏或其他 IO 错误均按空容忍；
     /// 返回前按 t 升序排序（磁盘数据可能被手工改过）
     pub fn load(account_id: &str) -> Self {
-        let text = match std::fs::read_to_string(history_file_path(account_id)) {
-            Ok(text) => text,
-            Err(_) => return Self::default(),
-        };
-        let mut store: Self = serde_json::from_str(&text).unwrap_or_default();
-        store.points.sort_by_key(|p| p.t);
-        store
+        let (points, _) = read_sorted(account_id, |p: &HistoryPoint| p.t);
+        Self { points }
     }
 
-    /// 原子写入该账号的 history-<id>.json（临时文件 + rename；先删目标再 rename，
-    /// Windows rename 不允许覆盖已存在文件，与 storage::save_json 同款）
+    /// 采样按原 JSON 结构紧凑写出。临时文件与目标同目录，直接替换，
+    /// 不在写入与重命名之间删除上一次完整的采样记录。
     pub fn save(&self, account_id: &str) -> Result<(), String> {
         let path = history_file_path(account_id);
         let dir = path.parent().unwrap_or_else(|| std::path::Path::new("."));
         std::fs::create_dir_all(dir).map_err(|e| format!("创建配置目录失败: {e}"))?;
 
-        let json = serde_json::to_string_pretty(self).map_err(|e| format!("序列化失败: {e}"))?;
+        let json = serde_json::to_vec(self).map_err(|e| format!("序列化失败: {e}"))?;
         let tmp_path = dir.join(format!("history-{account_id}.json.tmp"));
         std::fs::write(&tmp_path, json).map_err(|e| format!("写入临时文件失败: {e}"))?;
-        if path.exists() {
-            std::fs::remove_file(&path).map_err(|e| format!("删除旧文件失败: {e}"))?;
-        }
         std::fs::rename(&tmp_path, &path).map_err(|e| format!("重命名临时文件失败: {e}"))
     }
 }
@@ -153,6 +168,9 @@ pub(crate) fn legacy_history_file_path() -> PathBuf {
 fn now_unix() -> i64 {
     chrono::Utc::now().timestamp()
 }
+
+#[cfg(test)]
+mod compact_tests;
 
 #[cfg(test)]
 mod tests {

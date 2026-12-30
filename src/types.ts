@@ -113,6 +113,12 @@ export interface AccountPanel {
 
 /** 面板状态：get_panel_state / refresh_now 的返回，quota-updated 事件的 payload */
 export interface PanelState {
+  /** Process-local publication order. Event and command return share a stamp. */
+  revision?: number;
+  /** Last settled refresh or account change. Presentation-only updates reuse it. */
+  usage_revision?: number;
+  /** First cache read reserved a reply before the initial poll started. */
+  startup_pending?: boolean;
   /** 是否正在后台刷新（整轮全部账号，单航班） */
   loading: boolean;
   /** 各账号快照（顺序 = 账号列表顺序 = 面板页顺序） */
@@ -660,3 +666,86 @@ export interface QuotaPreferences {
   quiet: { start: number; end: number } | null;
   accounts: Record<string, QuotaNoticePolicy>;
 }
+
+// Local statistics use nullable source counters. Aggregate totals come
+// directly from booked calls, independently of the displayed breakdown.
+export type StatisticsDays = 1 | 7 | 30 | 90;
+export type StatisticsDimension = "project" | "agent" | "model" | "account" | "source";
+export type StatisticsCoverage = "recorded" | "zero" | "partial" | "missing";
+export type StatisticsFormat = "csv" | "json";
+export type StatisticsCounter = "input" | "output" | "cache_read" | "cache_write" | "reasoning";
+export type StatisticsSource = UsageHistorySource | "unknown";
+
+export interface StatisticsFilter {
+  days: StatisticsDays;
+  day: string | null;
+  project: string | null;
+  agent: string | null;
+  model: string | null;
+  account: string | null;
+  source: StatisticsSource | null;
+}
+
+export interface StatisticsSnapshot { at_ms: number; key: string }
+export interface StatisticsPart { tokens: number | null; known: number }
+export interface StatisticsPeriod {
+  from: string;
+  through: string;
+  ongoing: boolean;
+  calls: number;
+  tokens: number | null;
+  coverage: StatisticsCoverage;
+  covered_days: number;
+  parts: Record<StatisticsCounter, StatisticsPart>;
+}
+export interface StatisticsDay {
+  day: string;
+  calls: number;
+  tokens: number | null;
+  coverage: StatisticsCoverage;
+  last_scan_ms: number | null;
+}
+export interface StatisticsEntry {
+  value: string;
+  name: string | null;
+  tokens: number | null;
+  calls: number;
+}
+export interface StatisticsChoices { entries: StatisticsEntry[]; more: boolean }
+export interface StatisticsCall extends Record<StatisticsCounter, number | null> {
+  time: number;
+  project: string | null;
+  project_name: string | null;
+  agent: string | null;
+  model: string;
+  account: string;
+  source: StatisticsSource;
+  tokens: number | null;
+  cache_in_input: boolean;
+  complete: boolean;
+}
+export interface StatisticsPage { offset: number; calls: StatisticsCall[]; more: boolean }
+export interface StatisticsOverview {
+  snapshot: StatisticsSnapshot;
+  current: StatisticsPeriod;
+  previous: StatisticsPeriod;
+  days: StatisticsDay[];
+  facets: Record<StatisticsDimension, StatisticsChoices>;
+  page: StatisticsPage;
+}
+
+export type RetentionDays = 30 | 90 | 180 | 365 | null;
+export interface StatisticsPolicy { days: RetentionDays; today: string }
+export interface StatisticsCleanupScope {
+  from: string | null;
+  through: string;
+  account: string | null;
+  all_accounts: boolean;
+}
+export interface StatisticsCleanupPreview {
+  token: string;
+  calls: number;
+  tokens: number | null;
+  accounts: number;
+}
+export interface StatisticsReceipt { file: string; calls: number }

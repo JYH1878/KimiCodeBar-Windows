@@ -369,6 +369,7 @@ fn inner_with(account_id: &str, runtime: AccountRuntime) -> Inner {
     Inner {
         loading: true,
         accounts: HashMap::from([(account_id.to_string(), runtime)]),
+        ..Inner::default()
     }
 }
 

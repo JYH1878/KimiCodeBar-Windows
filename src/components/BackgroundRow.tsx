@@ -1,7 +1,6 @@
 import { useRef, useState, type ChangeEvent } from "react";
 import { useTranslation } from "react-i18next";
-import { convertFileSrc } from "@tauri-apps/api/core";
-import { clearBackgroundImage, isTauri, setBackgroundImage, setBackgroundPreset } from "../ipc";
+import { clearBackgroundImage, setBackgroundImage, setBackgroundPreset } from "../ipc";
 
 /** 与后端 background.rs 一致的大小上限（前端先拦一道，免得大文件白跑一趟 IPC） */
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
@@ -20,6 +19,7 @@ interface BackgroundRowProps {
   preset: string | null;
   /** 是否已上传自定义图（settings.background_image != null；选中预设时图保留但不生效） */
   imageSet: boolean;
+  imageUrl: string | null;
   /** 选择/上传/清除成功后回调（父组件重拉设置，保持状态新鲜） */
   onChanged: () => void;
 }
@@ -30,7 +30,7 @@ interface BackgroundRowProps {
  * 自定义图走隐藏 file input（PNG / JPG / WebP ≤10MB），FileReader 读成 base64 交后端嗅探校验。
  * 错误原样展示（后端中文报错）
  */
-export function BackgroundRow({ preset, imageSet, onChanged }: BackgroundRowProps) {
+export function BackgroundRow({ preset, imageSet, imageUrl, onChanged }: BackgroundRowProps) {
   const { t } = useTranslation();
   const fileRef = useRef<HTMLInputElement | null>(null);
   const [busy, setBusy] = useState(false);
@@ -140,8 +140,8 @@ export function BackgroundRow({ preset, imageSet, onChanged }: BackgroundRowProp
             disabled={busy}
             onClick={onCustomClick}
           >
-            {imageSet && isTauri ? (
-              <img src={convertFileSrc("bg", "kimibg")} alt="" />
+            {imageUrl ? (
+              <img src={imageUrl} alt="" />
             ) : (
               <span className="bg-plus">+</span>
             )}

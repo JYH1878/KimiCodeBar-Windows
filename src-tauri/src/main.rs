@@ -2,6 +2,7 @@
 
 mod cli;
 mod commands;
+mod desktop_runtime;
 mod diagnostics;
 mod hotkey;
 mod logging;
@@ -32,6 +33,7 @@ fn main() {
         std::process::exit(code);
     }
 
+    desktop_runtime::install();
     tauri::Builder::default()
         // single-instance 需最先注册：第二个实例启动时把已有实例的主面板显示出来
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
@@ -49,7 +51,7 @@ fn main() {
                         .is_some_and(|w| w.is_visible().unwrap_or(false));
                     if visible {
                         if let Some(window) = app.get_webview_window("main") {
-                            let _ = window.hide();
+                            let _ = panel::hide_main(&window);
                         }
                     } else {
                         panel::show_panel_for_second_instance(app);
@@ -85,6 +87,15 @@ fn main() {
             commands::get_panel_state,
             commands::get_data_health,
             commands::query_local_token_history,
+            commands::statistics::open_statistics,
+            commands::statistics::statistics_overview,
+            commands::statistics::statistics_page,
+            commands::statistics::statistics_choices,
+            commands::statistics::statistics_export,
+            commands::statistics::statistics_policy,
+            commands::statistics::statistics_set_policy,
+            commands::statistics::statistics_preview_cleanup,
+            commands::statistics::statistics_apply_cleanup,
             commands::set_panel_content_height,
             commands::get_usage_history,
             commands::get_local_usage,
@@ -172,7 +183,7 @@ fn main() {
                 let window = main_window.clone();
                 main_window.on_window_event(move |event| {
                     if let tauri::WindowEvent::Focused(false) = event {
-                        let _ = window.hide();
+                        let _ = panel::hide_main(&window);
                     }
                 });
             }

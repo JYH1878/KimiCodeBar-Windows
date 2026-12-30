@@ -80,7 +80,7 @@ pub(super) fn settle_new_lines_counted(
 }
 
 pub(super) fn settle_session(
-    lines: &[String],
+    lines: impl IntoIterator<Item = impl AsRef<str>>,
     model: &mut Option<String>,
     totals: &mut CodexTotals,
     seen: &mut std::collections::HashMap<String, i64>,
@@ -88,6 +88,7 @@ pub(super) fn settle_session(
     let mut events = Vec::new();
     let mut counts = HarnessCounts::default();
     for line in lines {
+        let line = line.as_ref();
         // 快速预过滤：只关心 event_msg(token_count) 与 turn_context，其余行直接跳过
         if !line.contains("session_meta")
             && !line.contains("compacted")
@@ -110,15 +111,32 @@ pub(super) fn settle_session(
                 let meta = &value["payload"];
                 if let Some(id) = meta["id"].as_str().filter(|id| !id.is_empty()) {
                     *totals = CodexTotals {
-                        session: Some(id.to_owned()),
+                        session: Some(super::history::fingerprint(id)),
                         parent_session: meta["forked_from_id"]
                             .as_str()
                             .filter(|s| !s.is_empty())
-                            .map(str::to_owned),
+                            .map(super::history::fingerprint),
                         ..Default::default()
                     };
                     *model = None;
                 }
+                totals.project = meta["cwd"]
+                    .as_str()
+                    .and_then(super::dimensions::Project::directory);
+                totals.agent = meta["agent_role"]
+                    .as_str()
+                    .or_else(|| meta["source"]["subagent"]["thread_spawn"]["agent_role"].as_str())
+                    .and_then(|role| super::dimensions::role("codex", role))
+                    .or_else(|| {
+                        if !meta["source"]["subagent"].is_null() {
+                            Some("subagent".into())
+                        } else if matches!(meta["source"].as_str(), Some("cli" | "vscode" | "exec"))
+                        {
+                            Some("main".into())
+                        } else {
+                            None
+                        }
+                    });
                 if meta["forked_from_id"].is_string() {
                     totals.fork_start = meta["timestamp"]
                         .as_str()
@@ -133,12 +151,15 @@ pub(super) fn settle_session(
                 counts.lines.non_usage += 1;
             }
             "turn_context" => {
+                if let Some(cwd) = value["payload"]["cwd"].as_str() {
+                    totals.project = super::dimensions::Project::directory(cwd);
+                }
                 if let Some(m) = value
                     .get("payload")
                     .and_then(|p| p.get("model"))
                     .and_then(|v| v.as_str())
                 {
-                    *model = Some(m.to_string());
+                    *model = Some(super::history::safe_model(m).to_owned());
                 }
                 counts.lines.non_usage += 1;
             }
@@ -188,18 +209,17 @@ pub(super) fn settle_session(
                     });
                     continue;
                 };
-                let (tokens, input, output) = read_token_parts(info, totals);
+                let (tokens, input, output, cached) = read_token_parts(info, totals);
                 if tokens > 0 && totals.fork_start.is_none() {
                     totals.ordinal += 1;
                     if let Some(session) = &totals.session {
-                        let key = serde_json::to_string(&(
+                        let key = super::history::fingerprint(&(
                             "codex",
                             session,
                             totals.ordinal,
                             ts_ms,
                             tokens,
-                        ))
-                        .unwrap();
+                        ));
                         if seen.insert(key, ts_ms).is_some() {
                             counts.lines.duplicates += 1;
                             continue;
@@ -208,15 +228,23 @@ pub(super) fn settle_session(
                     let mut history = super::history::Identity::new(
                         "codex",
                         &super::history::fingerprint(&(totals.ordinal, ts_ms)),
-                        totals.session.as_deref(),
+                        None,
                     );
+                    // v20 stores only the fingerprints that v19 computed
+                    // when creating each ledger identity.
+                    history.session = totals.session.clone();
                     if let Some(session) = &history.session {
                         history.key = super::history::fingerprint(&(session, &history.key));
                     }
-                    history.set_parent(totals.parent_session.as_deref());
-                    history.input = Some(input);
-                    history.output = Some(output);
-                    history.cache = info["last_token_usage"]["cached_input_tokens"].as_u64();
+                    history.parent = totals.parent_session.clone();
+                    history.input = input;
+                    history.output = output;
+                    history.cache = cached;
+                    let details = history.details_mut();
+                    details.project = totals.project.clone();
+                    details.agent = totals.agent.clone();
+                    details.raw_input = input;
+                    details.complete = input.is_some() && output.is_some();
                     counts.lines.usage += 1;
                     events.push(UsageEvent {
                         ts_ms,
@@ -255,7 +283,10 @@ fn read_tokens(info: &serde_json::Value, last: &mut CodexTotals) -> u64 {
     read_token_parts(info, last).0
 }
 
-fn read_token_parts(info: &serde_json::Value, last: &mut CodexTotals) -> (u64, u64, u64) {
+fn read_token_parts(
+    info: &serde_json::Value,
+    last: &mut CodexTotals,
+) -> (u64, Option<u64>, Option<u64>, Option<u64>) {
     let field = |group: &str, key: &str| info.get(group)?.get(key)?.as_u64();
     let input = field("last_token_usage", "input_tokens");
     let output = field("last_token_usage", "output_tokens");
@@ -268,6 +299,7 @@ fn read_token_parts(info: &serde_json::Value, last: &mut CodexTotals) -> (u64, u
         {
             last.input = 0;
             last.output = 0;
+            last.cached_input = None;
         }
         last.compacted = false;
     }
@@ -279,12 +311,47 @@ fn read_token_parts(info: &serde_json::Value, last: &mut CodexTotals) -> (u64, u
     let delta = current.diff(last);
     let di = current.input.saturating_sub(last.input);
     let dout = current.output.saturating_sub(last.output);
+    // A missing cumulative cache baseline is not zero after the first
+    // observation. Do not assign an earlier turn's cache to this one.
+    let previous = last.cached_input.or((last.input == 0).then_some(0));
+    let cache_total =
+        field("total_token_usage", "cached_input_tokens").filter(|&n| ti.is_some_and(|i| n <= i));
+    let reported = field("last_token_usage", "cached_input_tokens");
+    let cached = reported.or_else(|| {
+        if input.is_some_and(|input| input != di) {
+            return None;
+        }
+        cache_total?.checked_sub(previous?)
+    });
+    let input_delta = ti.filter(|&i| i >= last.input).map(|_| di);
+    let output_delta = to.filter(|&o| o >= last.output).map(|_| dout);
+    if current.input > last.input {
+        // An out-of-order cache snapshot is not a new lower baseline. If
+        // input did advance, wait for a fresh pair of comparable snapshots.
+        last.cached_input = match (cache_total, previous) {
+            (Some(total), Some(base)) if total < base => None,
+            (Some(total), _) => Some(total),
+            (None, _) => previous
+                .zip(reported)
+                .filter(|(_, n)| *n <= di && input.map_or(true, |n| n == di))
+                .and_then(|(base, n)| base.checked_add(n)),
+        };
+    } else if current.input == last.input && previous.is_none() {
+        last.cached_input = cache_total;
+    }
     last.merge_max(&current);
     if delta == 0 && ti.is_some() && to.is_some() {
-        return (0, 0, 0);
+        return (0, None, None, None);
     }
-    let (input, output) = (input.unwrap_or(di), output.unwrap_or(dout));
-    (input.saturating_add(output), input, output)
+    let input = input.or(input_delta);
+    let output = output.or(output_delta);
+    let cached = cached.filter(|&n| input.is_some_and(|i| n <= i));
+    (
+        input.unwrap_or(0).saturating_add(output.unwrap_or(0)),
+        input,
+        output,
+        cached,
+    )
 }
 
 #[cfg(test)]

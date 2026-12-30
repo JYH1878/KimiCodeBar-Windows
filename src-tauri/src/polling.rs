@@ -64,7 +64,17 @@ pub fn start(app: AppHandle) {
             let silence = crate::commands::total_silence();
 
             let started_at = Utc::now().timestamp();
-            let panel = do_refresh(&app).await;
+            // Reuse only an already-running, successful first round.
+            // All timer checks, notifications and local scans stay below.
+            let joined = if round == 1 {
+                app.state::<AppState>().first_tick(started_at).await
+            } else {
+                None
+            };
+            let panel = match joined {
+                Some(panel) => panel,
+                None => do_refresh(&app).await,
+            };
             // Local usage discovery must also run when every remote account is unavailable.
             crate::commands::refresh::kick_local_scan(&app);
             let settings = storage::load_settings().unwrap_or_default();
@@ -111,7 +121,7 @@ pub fn start(app: AppHandle) {
                 });
             }
             if recovery_changed && !silence {
-                let _ = app.emit("quota-updated", app.state::<AppState>().snapshot());
+                let _ = app.emit("quota-updated", app.state::<AppState>().panel_update(false));
             }
             // 取证日志（2026-09-08 验收后按拍板降级：只在动作实际发送或全静默模式下打，
             // 不再每轮一行）：汇总本轮 tray/notify/emit 动作 + 全屏守卫判定过程
@@ -171,8 +181,8 @@ async fn current_interval_secs() -> u64 {
         let view = scan_or_latest(
             local_usage::scan_in_flight(),
             SCAN_WAIT,
-            || tokio::task::spawn_blocking(local_usage::scan),
-            || local_usage::latest_view().unwrap_or_default(),
+            || tokio::task::spawn_blocking(local_usage::scan_times),
+            local_usage::latest_times,
         )
         .await;
         usage_active(Utc::now().timestamp_millis(), view.machine_last_event_at)

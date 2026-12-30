@@ -1,5 +1,6 @@
 import { useTranslation } from "react-i18next";
-import type { DailyUsage, HistoryPoint, LocalUsageStats } from "../types";
+import type { DailyUsage, LocalUsageStats } from "../types";
+import { sampleCount, sampleTime, sampleValue, type History } from "../historyBuffer";
 
 // 柱状图几何（viewBox 0 0 320 44）：7 根柱，柱宽 28、间距 16，水平居中
 const BAR_W = 28;
@@ -58,7 +59,7 @@ interface LocalUsageCardProps {
   /** null 等待首次扫描，undefined 表示请求失败。 */
   stats: PanelUsage | null | undefined;
   /** 该账号的历史采样点（算「今日已用占周配额」用）；null/缺省 = 未加载或无历史 */
-  history?: HistoryPoint[] | null;
+  history?: History | null;
 }
 
 /**
@@ -70,18 +71,27 @@ interface LocalUsageCardProps {
  * - 今日一个点都没有 → null（不显示该行）；所有点 weekly 缺失（DeepSeek / 无套餐）→ null。
  * 返回未取整的百分数（展示层负责 1 位小数），不封顶。
  */
-export function todayWeeklyQuotaPct(points: HistoryPoint[], now: Date = new Date()): number | null {
-  if (!points.length || points.reduce((last, point) => point.t >= last.t ? point : last).weekly == null) return null;
-  const valid = points
-    .filter((p): p is HistoryPoint & { weekly: number } => p.weekly !== null && p.weekly !== undefined)
-    .sort((a, b) => a.t - b.t);
-  if (valid.length === 0) return null;
-  const dayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime() / 1000;
-  const todayIdx = valid.findIndex((p) => p.t >= dayStart);
-  if (todayIdx < 0) return null; // 今日无样本
-  const latest = valid[valid.length - 1].weekly;
-  const baseline = todayIdx > 0 ? valid[todayIdx - 1].weekly : valid[todayIdx].weekly;
-  return latest < baseline ? latest : latest - baseline;
+export function todayWeeklyQuotaPct(points: History, now: Date = new Date()): number | null {
+  const midnight = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime() / 1000;
+  // Match stable time ordering, including unsorted imports and equal-second
+  // samples. Only the first point of today keeps the earlier tie.
+  let latest = -1, before = -1, first = -1;
+  const count = sampleCount(points);
+  for (let i = 0; i < count; i++) {
+    const time = sampleTime(points, i);
+    if (latest < 0 || time >= sampleTime(points, latest)) latest = i;
+    if (sampleValue(points, i, "weekly") == null) continue;
+    if (time < midnight) {
+      if (before < 0 || time >= sampleTime(points, before)) before = i;
+    } else if (first < 0 || time < sampleTime(points, first)) {
+      first = i;
+    }
+  }
+  if (first < 0) return null;
+  const value = sampleValue(points, latest, "weekly");
+  const baseline = sampleValue(points, before < 0 ? first : before, "weekly");
+  if (value == null || baseline == null) return null;
+  return value < baseline ? value : value - baseline;
 }
 
 /**

@@ -8,6 +8,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { openUrl } from "@tauri-apps/plugin-opener";
+import { decodeHistory, type History } from "./historyBuffer";
 import type {
   Account,
   AccountProvider,
@@ -23,6 +24,18 @@ import type {
   MonthlyInfo,
   PanelState,
   UpdateInfo,
+  RetentionDays,
+  StatisticsChoices,
+  StatisticsCleanupPreview,
+  StatisticsCleanupScope,
+  StatisticsDimension,
+  StatisticsFilter,
+  StatisticsFormat,
+  StatisticsOverview,
+  StatisticsPage,
+  StatisticsPolicy,
+  StatisticsReceipt,
+  StatisticsSnapshot,
   UsageHistoryFilter,
   UsageHistoryPage,
   WidgetLayout,
@@ -269,13 +282,55 @@ export function setPanelContentHeight(height: number, animate: boolean): void {
 }
 
 /** 立即刷新一次配额，返回最新面板状态 */
-export async function refreshNow(): Promise<PanelState> {
+export async function refreshNow(startupRevision?: number): Promise<PanelState> {
   if (!isTauri) {
     // 模拟网络延迟，便于调试加载态
     await new Promise((resolve) => setTimeout(resolve, 500));
     return getPanelState();
   }
-  return invoke<PanelState>("refresh_now");
+  return startupRevision === undefined
+    ? invoke<PanelState>("refresh_now")
+    : invoke<PanelState>("refresh_now", { startupRevision });
+}
+
+/** 隐藏顶层窗口不一定会隐藏 WebView2。只在读到原生隐藏时暂停装饰动画。 */
+export function onPanelVisibility(apply: (visible: boolean) => void) {
+  if (!isTauri) return;
+  let alive = true;
+  let unlisten: (() => void) | undefined;
+  let revision = 0;
+  const resume = () => {
+    revision++;
+    apply(true);
+  };
+  const watch = async () => {
+    // Use the same read-only command as Window.isVisible without loading
+    // the complete window management module in each panel document.
+    const label = "main";
+    const sync = async () => {
+      if (!alive) return;
+      resume();
+      const request = revision;
+      const visible = await invoke<boolean>("plugin:window|is_visible", { label }).catch(() => true);
+      if (request === revision && visible === false) {
+        apply(false);
+      }
+    };
+    // 先订阅再查初值，覆盖冷开、重载和注册期间的显隐变化。
+    const off = await listen("panel-visibility", sync, { target: { kind: "Window", label } });
+    if (!alive) return off();
+    unlisten = off;
+    await sync();
+  };
+  window.addEventListener("focus", resume);
+  void watch().catch(() => { if (alive) resume(); });
+  return () => {
+    alive = false;
+    window.removeEventListener("focus", resume);
+    resume();
+    // Tauri 的注销函数也可能返回 Promise，文档销毁时通道可能已断开。
+    void Promise.resolve(unlisten?.()).catch(() => {});
+  };
 }
 
 /** 打开设置窗口；section 指定定位分区（如 "account-add" 定位到账号添加表单） */
@@ -298,7 +353,9 @@ export function onSettingsNavigate(cb: (section: string) => void): () => void {
   }
   let unlisten: (() => void) | null = null;
   let cancelled = false;
-  listen<string>("settings-navigate", (event) => cb(event.payload)).then((fn) => {
+  listen<string>("settings-navigate", (event) => {
+    if (!cancelled) cb(event.payload);
+  }).then((fn) => {
     if (cancelled) fn();
     else unlisten = fn;
   });
@@ -320,7 +377,9 @@ export function onQuotaUpdated(cb: (state: PanelState) => void): () => void {
   let unlisten: (() => void) | null = null;
   // listen 异步完成注册；若组件在注册完成前卸载，用 cancelled 标记兜底反注册
   let cancelled = false;
-  listen<PanelState>("quota-updated", (event) => cb(event.payload)).then((fn) => {
+  listen<PanelState>("quota-updated", (event) => {
+    if (!cancelled) cb(event.payload);
+  }).then((fn) => {
     if (cancelled) fn();
     else unlisten = fn;
   });
@@ -340,7 +399,7 @@ export function onQuotaUpdated(cb: (state: PanelState) => void): () => void {
  * monthly 从 14 缓升到 15。
  * DeepSeek 账号与真实后端一致不写历史 → 返回空数组（详情页该行不渲染）。
  */
-export async function getUsageHistory(accountId: string): Promise<HistoryPoint[]> {
+export async function getUsageHistory(accountId: string): Promise<History> {
   if (!isTauri) {
     if (accountId === "mock-acc-3") return [];
     const nowSec = Math.floor(Date.now() / 1000);
@@ -368,7 +427,10 @@ export async function getUsageHistory(accountId: string): Promise<HistoryPoint[]
     }
     return points;
   }
-  return invoke<HistoryPoint[]>("get_usage_history", { accountId });
+  const reply = await invoke<ArrayBuffer | number[] | HistoryPoint[]>("get_usage_history", {
+    accountId, format: "f64le-v1",
+  });
+  return decodeHistory(reply);
 }
 
 // ============ 本地 Token 消耗统计（扫描 wire.jsonl，不依赖 API）============
@@ -504,11 +566,11 @@ export async function undoZcodeBackfill(token: string): Promise<number> {
 }
 
 /**
- * 订阅本地扫描完成通知（local-usage-updated，无 payload）。
+ * 订阅本地扫描完成通知（local-usage-updated）。已提交的清理另使旧会话页失效。
  * v1.13.0 起刷新结果不再等本地扫描：扫描在 quota-updated 之后才结算出新结果时补发本事件，
  * 面板据此重拉本地统计。返回反注册函数，供组件卸载时调用。
  */
-export function onLocalUsageUpdated(cb: () => void): () => void {
+export function onLocalUsageUpdated(cb: () => void, onCleanup?: () => void): () => void {
   if (!isTauri) {
     // 浏览器 mock 没有后端推送，返回空的反注册函数
     return () => {};
@@ -516,7 +578,11 @@ export function onLocalUsageUpdated(cb: () => void): () => void {
   let unlisten: (() => void) | null = null;
   // 与 onQuotaUpdated 相同的兜底：注册完成前卸载也能正确反注册
   let cancelled = false;
-  listen("local-usage-updated", () => cb()).then((fn) => {
+  listen("local-usage-updated", (event) => {
+    if (cancelled) return;
+    if (event.payload === "history-cleared") onCleanup?.();
+    cb();
+  }).then((fn) => {
     if (cancelled) fn();
     else unlisten = fn;
   });
@@ -788,6 +854,18 @@ function mockCredentialStatus(accountId: string): CredentialStatus {
   };
 }
 
+// Theme and the entry component mount in the same effect pass. Start the
+// read immediately and drop the shared promise before the next turn, even
+// if it has not settled. Explicit reloads always call getSettings directly.
+let initialSettings: Promise<AppSettings> | undefined;
+export function getInitialSettings(): Promise<AppSettings> {
+  if (!initialSettings) {
+    initialSettings = getSettings();
+    queueMicrotask(() => { initialSettings = undefined; });
+  }
+  return initialSettings;
+}
+
 /** 获取应用设置 */
 export async function getSettings(): Promise<AppSettings> {
   if (!isTauri) {
@@ -897,7 +975,9 @@ export function onSettingsChanged(cb: (settings: AppSettings) => void): () => vo
   let unlisten: (() => void) | null = null;
   // 与 onQuotaUpdated 相同的兜底：注册完成前卸载也能正确反注册
   let cancelled = false;
-  listen<AppSettings>("settings-changed", (event) => cb(event.payload)).then((fn) => {
+  listen<AppSettings>("settings-changed", (event) => {
+    if (!cancelled) cb(event.payload);
+  }).then((fn) => {
     if (cancelled) fn();
     else unlisten = fn;
   });
@@ -1202,7 +1282,9 @@ export function onDeviceLoginUpdated(cb: (state: DeviceLoginState) => void): () 
   let unlisten: (() => void) | null = null;
   // 与 onQuotaUpdated 相同的兜底：注册完成前卸载也能正确反注册
   let cancelled = false;
-  listen<DeviceLoginState>("device-login-updated", (event) => cb(event.payload)).then((fn) => {
+  listen<DeviceLoginState>("device-login-updated", (event) => {
+    if (!cancelled) cb(event.payload);
+  }).then((fn) => {
     if (cancelled) fn();
     else unlisten = fn;
   });
@@ -1255,7 +1337,9 @@ export function onUpdateInfo(cb: (info: UpdateInfo) => void): () => void {
   let unlisten: (() => void) | null = null;
   // 与 onQuotaUpdated 相同的兜底：注册完成前卸载也能正确反注册
   let cancelled = false;
-  listen<UpdateInfo>("update-info", (event) => cb(event.payload)).then((fn) => {
+  listen<UpdateInfo>("update-info", (event) => {
+    if (!cancelled) cb(event.payload);
+  }).then((fn) => {
     if (cancelled) fn();
     else unlisten = fn;
   });
@@ -1290,4 +1374,54 @@ export async function exportDiagnostics(): Promise<string> {
 export function queryUsageHistory(filter: UsageHistoryFilter): Promise<UsageHistoryPage> {
   if (!isTauri) return Promise.resolve({ sessions: [], calls: [], more: false });
   return invoke("query_local_token_history", { filter });
+}
+
+// These commands are called only by the dedicated statistics webview,
+// except for the explicit open action from the tray panel and settings.
+export function openStatistics(): Promise<void> {
+  return invoke("open_statistics");
+}
+
+// Per-document dispatch order. Keep this transport metadata out of the
+// filter and ledger snapshot, which also bind independent exports.
+let reportSequence = 0;
+let reportOwners: WeakMap<StatisticsSnapshot, number> | undefined;
+function reportOptions(id: number | undefined) {
+  return id === undefined ? undefined : { headers: { "x-kcb-report": String(id) } };
+}
+
+export async function getStatistics(filter: StatisticsFilter): Promise<StatisticsOverview> {
+  const id = ++reportSequence;
+  const result = await invoke<StatisticsOverview>("statistics_overview", { filter }, reportOptions(id));
+  reportOwners ??= new WeakMap();
+  reportOwners.set(result.snapshot, id);
+  return result;
+}
+
+export function getStatisticsPage(filter: StatisticsFilter, snapshot: StatisticsSnapshot, offset: number): Promise<StatisticsPage> {
+  return invoke("statistics_page", { filter, snapshot, offset }, reportOptions(reportOwners?.get(snapshot)));
+}
+
+export function getStatisticsChoices(filter: StatisticsFilter, snapshot: StatisticsSnapshot, dimension: StatisticsDimension, offset: number): Promise<StatisticsChoices> {
+  return invoke("statistics_choices", { filter, snapshot, dimension, offset }, reportOptions(reportOwners?.get(snapshot)));
+}
+
+export function exportStatistics(filter: StatisticsFilter, snapshot: StatisticsSnapshot, format: StatisticsFormat): Promise<StatisticsReceipt> {
+  return invoke("statistics_export", { filter, snapshot, format });
+}
+
+export function getStatisticsPolicy(): Promise<StatisticsPolicy> {
+  return invoke("statistics_policy");
+}
+
+export function setStatisticsPolicy(days: RetentionDays): Promise<StatisticsPolicy> {
+  return invoke("statistics_set_policy", { days });
+}
+
+export function previewStatisticsCleanup(scope: StatisticsCleanupScope): Promise<StatisticsCleanupPreview> {
+  return invoke("statistics_preview_cleanup", { scope });
+}
+
+export function applyStatisticsCleanup(scope: StatisticsCleanupScope, token: string): Promise<number> {
+  return invoke("statistics_apply_cleanup", { scope, token });
 }

@@ -106,6 +106,9 @@ use crate::history::HistoryPoint;
 
 mod claude;
 mod codex;
+#[cfg(test)]
+mod day_tests;
+mod dimensions;
 mod engine;
 mod health;
 pub mod history;
@@ -113,6 +116,7 @@ mod isolate;
 mod lines;
 mod opencode;
 mod state;
+pub mod statistics;
 mod tail;
 mod zcode;
 pub mod zcode_attribution;
@@ -124,12 +128,11 @@ pub use health::{
 };
 use lines::{bump_kind, KindCounts, Parsed};
 pub use lines::{KindCount, LineCounts, UnrecognizedKind};
-use state::load_state;
 // 以下仅供测试模块经 `use super::*` 取用（测试直接驱动状态读写与续读判定）
 #[cfg(test)]
 use engine::scan_full;
 #[cfg(test)]
-use state::{fresh_state, save_state, FileCursor, STATE_VERSION};
+use state::{fresh_state, load_state, save_state, FileCursor, STATE_VERSION};
 #[cfg(test)]
 use tail::read_new_lines;
 
@@ -274,11 +277,11 @@ fn cache_guard() -> std::sync::MutexGuard<'static, Option<(i64, ScanView)>> {
 }
 
 /// 节流窗口内的缓存结果
-fn cached_view(now_secs: i64) -> Option<ScanView> {
+fn cached_view<T>(now_secs: i64, select: &impl Fn(&ScanView) -> T) -> Option<T> {
     cache_guard()
         .as_ref()
         .filter(|(scanned_at, _)| now_secs - *scanned_at < THROTTLE_SECS)
-        .map(|(_, view)| view.clone())
+        .map(|(_, view)| select(view))
 }
 
 /// 发布闸门（纯函数便于单测）：本轮序号仍是最新一轮才允许写入缓存
@@ -317,15 +320,49 @@ mod test_support {
 /// 数据，丢了重扫即可。额外目录在独立线程、5 秒预算内完成，卡住的来源不会拖住本轮
 /// （按「超时」上报，既有游标保留）。
 pub fn scan() -> ScanView {
+    scan_result(Clone::clone)
+}
+
+/// Take just the caller's data. Never retain a previous generation or
+/// serialize, inspect credentials or touch disk with SCAN_CACHE locked.
+pub fn scan_for_account(id: &str) -> LocalUsageStats {
+    scan_result(|view| view.for_account(id))
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct ScanTimes {
+    pub machine_last_event_at: Option<i64>,
+    pub last_scan_at: Option<i64>,
+}
+
+fn times(view: &ScanView) -> ScanTimes {
+    ScanTimes {
+        machine_last_event_at: view.machine_last_event_at,
+        last_scan_at: view.health.last_scan_at,
+    }
+}
+
+pub fn scan_times() -> ScanTimes {
+    scan_result(times)
+}
+
+pub fn latest_times() -> ScanTimes {
+    cache_guard()
+        .as_ref()
+        .map(|(_, view)| times(view))
+        .unwrap_or_default()
+}
+
+fn scan_result<T>(select: impl Fn(&ScanView) -> T) -> T {
     let now_secs = chrono::Local::now().timestamp();
-    if let Some(view) = cached_view(now_secs) {
+    if let Some(view) = cached_view(now_secs, &select) {
         return view;
     }
     let _guard = SCAN_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     // 等锁期间可能已有同轮扫描完成：再查一次缓存，不重复全量读盘
-    if let Some(view) = cached_view(chrono::Local::now().timestamp()) {
+    if let Some(view) = cached_view(chrono::Local::now().timestamp(), &select) {
         return view;
     }
     let seq = SCAN_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
@@ -333,13 +370,14 @@ pub fn scan() -> ScanView {
     #[cfg(test)]
     let _active = test_support::ActiveScan::enter();
     let view = scan_fresh(chrono::Local::now().timestamp_millis(), &chrono::Local);
+    let result = select(&view);
     // 代次闸门：持锁期间 seq 恒为最新；闸门是为「将来有人把扫描挪到锁外」设的防线
     if should_publish(seq, SCAN_SEQ.load(Ordering::SeqCst)) {
         // 全量重扫可能超过节流周期，等待中的请求仍应共享刚完成的结果。
-        *cache_guard() = Some((chrono::Local::now().timestamp(), view.clone()));
+        *cache_guard() = Some((chrono::Local::now().timestamp(), view));
     }
     SCAN_IN_FLIGHT.store(false, Ordering::SeqCst);
-    view
+    result
 }
 
 /// Clear the local token details for a removed account and invalidate its scan view.
@@ -366,10 +404,10 @@ pub fn scan_in_flight() -> bool {
 /// 当前健康快照（不触发扫描）：进程内有完成结果取其健康部分；尚未扫过则由落盘状态
 /// 拼一份（状态 = never，带重启前的 last_scan_at 与累计数字），健康页首屏用
 pub fn health() -> ScanHealth {
-    match latest_view() {
-        Some(view) => view.health,
-        None => engine::persisted_health(&state_file_path(), chrono::Local::now().date_naive()),
-    }
+    let cached = cache_guard().as_ref().map(|(_, view)| view.health.clone());
+    cached.unwrap_or_else(|| {
+        engine::persisted_health(&state_file_path(), chrono::Local::now().date_naive())
+    })
 }
 
 /// 不节流的完整扫描（scan 去掉进程内缓存的部分，测试可直接驱动）：
@@ -439,6 +477,7 @@ where
     // 本轮最多等 EXTRA_DIR_BUDGET——卡住的目录按「超时」上报，其余来源照常出数。
     let state_path = state_file_path();
     let mut extra_results: Vec<engine::ExtraRootScan> = Vec::new();
+    let mut saved = None;
     let extra_dirs = crate::storage::load_settings()
         .unwrap_or_default()
         .extra_scan_dirs;
@@ -449,7 +488,9 @@ where
             SourceState::NotConfigured,
         ));
     } else {
-        let state = load_state(&state_path);
+        // SCAN_LOCK covers both discovery and the following ledger update.
+        // Workers only get independent slices, never a reference to saved.
+        saved = state::read_state(&state_path);
         // 全部目录同时启动、共用一个截止时间：10 个目录都不可达时最坏也只等
         // EXTRA_DIR_BUDGET，而不是每个各等一遍。先按设置顺序占位，结论回填
         let deadline = Instant::now() + EXTRA_DIR_BUDGET;
@@ -457,7 +498,6 @@ where
         for (idx, dir) in extra_dirs.iter().enumerate() {
             let home = PathBuf::from(dir);
             let root = tail::path_key(&home);
-            let slice = engine::state_slice_under(&state, &root);
             let ordinal = idx as u32 + 1;
             let source_index = sources.len();
             sources.push(LocalSourceHealth::new(
@@ -469,8 +509,12 @@ where
             ));
             pending.push((
                 source_index,
-                isolate::start(&format!("{}:{root}", kinds::EXTRA_DIR), move || {
-                    engine::scan_extra_root(&home, slice, source_index)
+                isolate::start_prepared(&format!("{}:{root}", kinds::EXTRA_DIR), || {
+                    let slice = saved
+                        .as_ref()
+                        .map(|state| engine::state_slice_under(state, &root))
+                        .unwrap_or_else(state::fresh_state);
+                    move || engine::scan_extra_root(&home, slice, source_index)
                 }),
             ));
         }
@@ -497,9 +541,9 @@ where
     let mut view = engine::scan_full_with(
         &targets,
         &harness,
-        &extra_results,
+        extra_results,
         sources,
-        &state_path,
+        (&state_path, saved),
         now_ms,
         tz,
     );
@@ -695,14 +739,11 @@ struct UsageFields {
 }
 
 impl UsageFields {
-    /// 全字段求和（usage.record 的 tokens 口径）
-    fn total(&self) -> u64 {
-        self.input_other + self.output + self.input_cache_read + self.input_cache_creation
-    }
-
-    /// 输入总量（缓存命中率分母口径：三个输入分量之和，不含 output）
-    fn input_total(&self) -> u64 {
-        self.input_other + self.input_cache_read + self.input_cache_creation
+    /// Separate cache counters on the wire, inclusive input for the tray.
+    fn input_total(&self) -> Option<u64> {
+        self.input_other
+            .checked_add(self.input_cache_read)?
+            .checked_add(self.input_cache_creation)
     }
 }
 
@@ -743,17 +784,44 @@ fn usage_event_from_value(value: serde_json::Value) -> Result<UsageEvent, Unreco
         #[serde(default)]
         time: Option<i64>,
     }
+    let fields = &value["usage"];
+    let output = fields["output"].as_u64();
+    let cache = fields["inputCacheRead"].as_u64();
+    let raw_input = fields["inputOther"].as_u64();
+    let cache_write = fields["inputCacheCreation"].as_u64();
+    let all_inputs = raw_input.is_some() && cache.is_some() && cache_write.is_some();
+    let details = history::Details {
+        raw_input,
+        cache_write,
+        complete: all_inputs && output.is_some(),
+        project: value["cwd"]
+            .as_str()
+            .and_then(dimensions::Project::directory),
+        agent: value["agentId"]
+            .as_str()
+            .and_then(|id| dimensions::agent_id("kimi", id)),
+        ..Default::default()
+    };
     let line: WireLine = serde_json::from_value(value).map_err(|_| UnrecognizedKind::Malformed)?;
     // 无法定位日期的事件没有统计价值（真实数据 time 恒存在）
     let ts_ms = line.time.ok_or(UnrecognizedKind::MissingTime)?;
     let usage = line.usage.unwrap_or_default();
+    let input_total = usage.input_total().ok_or(UnrecognizedKind::Malformed)?;
     Ok(UsageEvent {
         ts_ms,
         model: line.model.unwrap_or_else(|| "unknown".to_string()),
-        tokens: usage.total(),
+        tokens: input_total
+            .checked_add(usage.output)
+            .ok_or(UnrecognizedKind::Malformed)?,
         cache_read: usage.input_cache_read,
-        input_total: usage.input_total(),
-        history: history::Identity::default(),
+        input_total,
+        history: history::Identity {
+            input: all_inputs.then_some(input_total),
+            output,
+            cache,
+            details: Some(Box::new(details)),
+            ..Default::default()
+        },
     })
 }
 
@@ -922,13 +990,23 @@ impl UsageAggregator {
         );
         self.events += 1;
         if let Some(date) = date_key(event.ts_ms, tz) {
-            *self.by_date.entry(date.clone()).or_insert(0) += event.tokens;
-            let models = self.by_date_model.entry(date.clone()).or_default();
-            *models.entry(event.model.clone()).or_insert(0) += event.tokens;
+            // Only a new day or a new model needs an owned key. Retain
+            // measured zeros on first observation just like any other value.
+            fn add_to(map: &mut HashMap<String, u64>, key: &str, amount: u64) {
+                match map.get_mut(key) {
+                    Some(total) => *total += amount,
+                    None => {
+                        map.insert(key.to_owned(), amount);
+                    }
+                }
+            }
+            add_to(&mut self.by_date, &date, event.tokens);
             // 命中率分子分母：Kimi/ZCode 携带真实分量，Claude/Codex/OpenCode
             // 为 0/0 不影响比率（全 0/0 日分母为 0 → None）
-            *self.by_date_cache_read.entry(date.clone()).or_insert(0) += event.cache_read;
-            *self.by_date_input.entry(date).or_insert(0) += event.input_total;
+            add_to(&mut self.by_date_cache_read, &date, event.cache_read);
+            add_to(&mut self.by_date_input, &date, event.input_total);
+            let models = self.by_date_model.entry(date).or_default();
+            add_to(models, &event.model, event.tokens);
         }
     }
 
@@ -973,58 +1051,69 @@ impl UsageAggregator {
     /// 由累计聚合出统计视图：today 为本地今天；now_ms 为扫描时刻（输出速率窗口锚点）；
     /// daily 为最近 7 个自然日（升序、缺日补 0）；by_model 为今日分模型降序 top 5
     fn finish(&self, today: NaiveDate, last_scan_at: Option<i64>, now_ms: i64) -> LocalUsageStats {
-        let day_tokens = |date: NaiveDate| {
-            self.by_date
-                .get(&date.format("%Y-%m-%d").to_string())
-                .copied()
-                .unwrap_or(0)
-        };
-        // 当日缓存命中率 = 缓存读 / 输入总量；输入为 0（无事件 / 纯 output /
-        // 全 0/0 harness 事件）→ None（前端不渲染该行）
-        let day_cache_hit_rate = |date: NaiveDate| {
-            let key = date.format("%Y-%m-%d").to_string();
-            let input = self.by_date_input.get(&key).copied().unwrap_or(0);
-            if input == 0 {
-                return None;
-            }
-            Some(self.by_date_cache_read.get(&key).copied().unwrap_or(0) as f64 / input as f64)
-        };
-        let daily = (0..DAILY_DAYS)
+        // Each calendar label is both the display value and the lookup key.
+        let daily: Vec<_> = (0..DAILY_DAYS)
             .rev()
             .map(|i| {
-                let date = today - chrono::Duration::days(i);
+                use std::fmt::Write;
+                let mut date = String::with_capacity(10);
+                write!(date, "{}", today - chrono::Duration::days(i)).unwrap();
+                let input = self.by_date_input.get(&date).copied().unwrap_or(0);
                 DailyUsage {
-                    date: date.format("%Y-%m-%d").to_string(),
-                    tokens: day_tokens(date),
-                    cache_hit_rate: day_cache_hit_rate(date),
+                    tokens: self.by_date.get(&date).copied().unwrap_or(0),
+                    cache_hit_rate: (input != 0).then(|| {
+                        self.by_date_cache_read.get(&date).copied().unwrap_or(0) as f64
+                            / input as f64
+                    }),
+                    date,
                 }
             })
             .collect();
-        let mut by_model: Vec<ModelUsage> = self
-            .by_date_model
-            .get(&today.format("%Y-%m-%d").to_string())
-            .map(|models| {
-                models
-                    .iter()
-                    .map(|(model, tokens)| ModelUsage {
-                        model: model.clone(),
-                        tokens: *tokens,
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        // tokens 降序；并列按模型名升序，保证输出确定
-        by_model.sort_by(|a, b| b.tokens.cmp(&a.tokens).then_with(|| a.model.cmp(&b.model)));
-        by_model.truncate(TOP_MODELS);
+        let current = &daily[daily.len() - 1];
+        // A same-generation scan cache may predate today's label checks.
+        // Merge unsafe spellings before the top-five cutoff, without changing
+        // any cursor or re-reading the ledger in the tray.
+        let mut totals = HashMap::<&str, u64>::new();
+        if let Some(models) = self.by_date_model.get(&current.date) {
+            for (name, &tokens) in models {
+                let total = totals.entry(history::safe_model(name)).or_default();
+                let Some(sum) = total.checked_add(tokens) else {
+                    tracing::warn!("Cached usage model breakdown exceeds the counter range");
+                    totals.clear();
+                    break;
+                };
+                *total = sum;
+            }
+        }
+        // The published view may live for many polling cycles. Keep a
+        // bounded ranking instead of retaining slots for every seen model.
+        let mut by_model = Vec::<ModelUsage>::with_capacity(TOP_MODELS.min(totals.len()));
+        for (model, tokens) in totals {
+            let pos = by_model.partition_point(|m| {
+                m.tokens > tokens || (m.tokens == tokens && m.model.as_str() < model)
+            });
+            if pos < TOP_MODELS {
+                if by_model.len() == TOP_MODELS {
+                    by_model.pop();
+                }
+                by_model.insert(
+                    pos,
+                    ModelUsage {
+                        model: model.to_owned(),
+                        tokens,
+                    },
+                );
+            }
+        }
         LocalUsageStats {
-            today_tokens: day_tokens(today),
-            yesterday_tokens: day_tokens(today - chrono::Duration::days(1)),
+            today_tokens: current.tokens,
+            yesterday_tokens: daily[daily.len() - 2].tokens,
+            today_cache_hit_rate: current.cache_hit_rate,
             daily,
             by_model,
             last_scan_at,
             last_event_at: self.last_event_at,
             recent_output_tok_per_sec: self.recent_output_rate(now_ms),
-            today_cache_hit_rate: day_cache_hit_rate(today),
             // 视图组装完由 ScanView::mark_coverage 统一填写
             measured: None,
             ambiguous_pairing: false,
@@ -1038,6 +1127,7 @@ fn fold_secondary_model(by_model: &mut Vec<ModelUsage>, target: &str) {
     let Some(idx) = by_model.iter().position(|m| m.model == SECONDARY_SENTINEL) else {
         return;
     };
+    let target = history::safe_model(target);
     let secondary = by_model.remove(idx);
     match by_model.iter_mut().find(|m| m.model == target) {
         Some(m) => m.tokens += secondary.tokens,
@@ -1656,7 +1746,11 @@ mod coverage_tests;
 #[cfg(test)]
 mod engine_tests;
 #[cfg(test)]
+mod memory_tests;
+#[cfg(test)]
 mod regression_tests;
+#[cfg(test)]
+mod statistics_tests;
 #[cfg(test)]
 #[allow(clippy::disallowed_methods)]
 mod tests;

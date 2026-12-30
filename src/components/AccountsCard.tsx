@@ -32,13 +32,17 @@ interface AccountsCardProps {
    *  卡片滚动到添加表单并聚焦名称输入框 */
   addFocusTick: number;
   zcodeFocusTick?: number;
+  initialAccounts?: Account[];
+  onAccountsChanged?: (accounts: Account[]) => void;
 }
 
 /** 设置页「账号」管理卡：账号列表（改名/排序/二次确认删除）+ 添加表单 +
  *  按账号的凭证配置区（登录方式 / API Key / OAuth / 网页 token 全部从全局迁入本卡） */
-export function AccountsCard({ open, onToggle, addFocusTick, zcodeFocusTick = 0 }:  AccountsCardProps) {
+export function AccountsCard({ open, onToggle, addFocusTick, zcodeFocusTick = 0,
+  initialAccounts, onAccountsChanged }: AccountsCardProps) {
   const { t } = useTranslation();
-  const [accounts, setAccounts] = useState<Account[]>([]);
+  const [accounts, setAccounts] = useState<Account[]>(initialAccounts ?? []);
+  const reads = useRef({ initial: initialAccounts, revision: 0 });
   const [zcode, setZcode] = useState<ZcodeAttributionStatus>();
   const [zcodeOpen, setZcodeOpen] = useState(false);
   const zcodeFocusDone = useRef(0);
@@ -87,11 +91,17 @@ export function AccountsCard({ open, onToggle, addFocusTick, zcodeFocusTick = 0 
   const addFormRef = useRef<HTMLDivElement>(null);
   const nameInputRef = useRef<HTMLInputElement>(null);
 
-  /** 重拉账号列表与全部凭证徽标（≤10 个账号，一次全拉开销可忽略） */
-  const reload = useCallback(async () => {
+  /** Reuse the settings page's first list. Later edits refresh the card and
+   * both settings selectors from the same snapshot, including an empty list. */
+  const reload = useCallback(async (initial?: Account[]) => {
+    const revision = ++reads.current.revision;
     try {
-      const list = await listAccounts();
-      setAccounts(list);
+      const list = initial ?? await listAccounts();
+      if (revision !== reads.current.revision) return;
+      if (!initial) {
+        setAccounts(list);
+        onAccountsChanged?.(list);
+      }
       const entries = await Promise.all(
         list.map(async (a) => {
           try {
@@ -101,13 +111,14 @@ export function AccountsCard({ open, onToggle, addFocusTick, zcodeFocusTick = 0 
           }
         }),
       );
+      if (revision !== reads.current.revision) return;
       const map: Record<string, CredentialStatus> = {};
       for (const e of entries) if (e !== null) map[e[0]] = e[1];
       setStatusMap(map);
     } catch {
       // 列表拉取失败不打断设置页，下次操作时再试
     }
-  }, []);
+  }, [onAccountsChanged]);
 
   /** 单账号凭证状态重拉（该账号凭证变更后调用） */
   const reloadStatus = useCallback(async (accountId: string) => {
@@ -120,8 +131,14 @@ export function AccountsCard({ open, onToggle, addFocusTick, zcodeFocusTick = 0 
   }, []);
 
   useEffect(() => {
-    void reload();
-    return onSettingsChanged(() => void reload());
+    const batch = reads.current;
+    void reload(batch.initial);
+    batch.initial = undefined;
+    const stop = onSettingsChanged(() => void reload());
+    return () => {
+      batch.revision++;
+      stop?.();
+    };
   }, [reload]);
 
   // 面板「+」定位到添加表单：滚动 + 聚焦名称输入

@@ -26,6 +26,8 @@ pub(super) struct Cursor {
     #[serde(skip)]
     dirty: HashSet<String>,
     #[serde(skip)]
+    fresh: HashSet<String>,
+    #[serde(skip)]
     changed_spans: HashSet<String>,
     #[serde(skip)]
     loaded_links: HashSet<String>,
@@ -34,7 +36,7 @@ pub(super) struct Cursor {
 }
 
 #[derive(Default, Debug, Clone, Serialize, Deserialize)]
-struct Pair {
+pub(super) struct Pair {
     database: Vec<String>,
     mirrors: Vec<Projection>,
     ambiguous: bool,
@@ -72,6 +74,10 @@ pub(super) struct Booked {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct Entry {
+    /// Hash of the amount tuple for one-to-one matching of late mirrors.
+    /// Never keep the original counters, model, session, project or owner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retired: Option<String>,
     pub id: Option<String>,
     pub model: String,
     pub time: i64,
@@ -86,8 +92,75 @@ pub(super) struct Entry {
 }
 
 impl Entry {
+    fn amount_proof(&self) -> String {
+        self.retired
+            .clone()
+            .unwrap_or_else(|| history::fingerprint(&(self.input, self.tokens)))
+    }
+
+    pub fn same_amounts(&self, other: &Self) -> bool {
+        if self.retired.is_some() || other.retired.is_some() {
+            self.amount_proof() == other.amount_proof()
+        } else {
+            self.input == other.input && self.tokens == other.tokens
+        }
+    }
+
+    pub fn retire(&mut self) {
+        self.retired = Some(self.amount_proof());
+        self.model.clear();
+        self.bucket.clear();
+        self.time = 0;
+        self.input = 0;
+        self.tokens = 0;
+        self.cache = 0;
+        self.history = history::Identity {
+            source: "zcode".into(),
+            key: std::mem::take(&mut self.history.key),
+            file_alias: self.history.file_alias.take(),
+            ..Default::default()
+        };
+    }
+
+    fn combined_details(&self, mirrors: &[&Entry]) -> Option<Box<history::Details>> {
+        if self.retired.is_some() {
+            return None;
+        }
+        let mut details = self.history.details.clone()?;
+        let candidates: Vec<_> = mirrors
+            .iter()
+            .filter(|m| {
+                m.retired.is_none()
+                    && self.same_amounts(m)
+                    && m.history.input == self.history.input
+                    && m.history.output == self.history.output
+            })
+            .filter_map(|m| m.history.details.as_deref().map(|d| (m.history.cache, d)))
+            .collect();
+        fn agreed<T: Eq>(mut values: impl Iterator<Item = T>) -> Option<T> {
+            let value = values.next()?;
+            values.all(|v| v == value).then_some(value)
+        }
+        if details.cache_write.is_none() {
+            details.cache_write = agreed(
+                candidates
+                    .iter()
+                    .filter(|(cache, _)| *cache == self.history.cache)
+                    .filter_map(|(_, d)| d.cache_write),
+            );
+        }
+        if details.project.is_none() {
+            details.project = agreed(candidates.iter().filter_map(|(_, d)| d.project.clone()));
+        }
+        if details.agent.is_none() {
+            details.agent = agreed(candidates.iter().filter_map(|(_, d)| d.agent.clone()));
+        }
+        Some(details)
+    }
+
     pub fn same_usage(&self, other: &Self) -> bool {
-        self.model == other.model
+        self.retired == other.retired
+            && self.model == other.model
             && self.time == other.time
             && self.bucket == other.bucket
             && self.cache == other.cache
@@ -108,6 +181,22 @@ impl Entry {
 }
 
 impl Pair {
+    pub fn redact(&mut self, removed: &HashSet<String>) -> bool {
+        let mut changed = false;
+        for copy in &mut self.mirrors {
+            if removed.contains(&copy.entry.history.key)
+                || copy
+                    .paired_db
+                    .as_ref()
+                    .is_some_and(|id| removed.contains(&history::fingerprint(id)))
+            {
+                copy.entry.retire();
+                changed = true;
+            }
+        }
+        changed
+    }
+
     fn spans<'a>(&'a self, booked: &'a HashMap<String, Booked>) -> impl Iterator<Item = &'a str> {
         self.database
             .iter()
@@ -122,6 +211,9 @@ impl Cursor {
         let Some(id) = booked.entry.id.clone() else {
             return;
         };
+        if old.is_none() {
+            self.fresh.insert(id.clone());
+        }
         if let Some((key, old)) = old.and_then(|old| Some((old.link.as_ref()?, old))) {
             if let Some(pair) = self.pairs.get_mut(key) {
                 pair.database.retain(|row| row != &id);
@@ -311,14 +403,68 @@ impl Cursor {
         for key in group {
             self.pairs.get_mut(key).expect("reconciled group").ambiguous = ambiguous;
         }
+        // A late canonical database row can replace an already-erased
+        // standalone rollout. Retire only the newly matched row, never an
+        // independently booked, pre-existing call in the same lineage.
+        for ((key, index), paired_db) in &decisions {
+            if self.pairs[*key].mirrors[*index].entry.retired.is_none() {
+                continue;
+            }
+            let Some(id) = paired_db.as_ref().filter(|id| self.fresh.contains(*id)) else {
+                continue;
+            };
+            let Some(booked) = self.booked.get_mut(id) else {
+                continue;
+            };
+            if booked.entry.retired.is_none() {
+                changes.remove.push(booked.entry.clone());
+                booked.entry.retire();
+                changes.evidence.push(history::Change::Evidence(
+                    "call",
+                    id.clone(),
+                    serde_json::to_string(booked).expect("redacted call is serializable"),
+                ));
+            }
+        }
+        // Keep the original DB identity in replay evidence. Enrich only
+        // the visible row from the current one-to-one, amount-equal matches.
+        // A later unpair removes previously supplied fields.
+        let mut matches: HashMap<&str, Vec<&Entry>> = HashMap::new();
+        for ((key, index), current) in &decisions {
+            let projection = &self.pairs[*key].mirrors[*index];
+            if let Some(old) = projection.paired_db.as_deref() {
+                matches.entry(old).or_default();
+            }
+            if let Some(id) = current.as_deref() {
+                matches.entry(id).or_default().push(&projection.entry);
+            }
+        }
+        for (id, mirrors) in matches {
+            if let Some(db) = self.booked.get(id) {
+                if let Some(details) = db.entry.combined_details(&mirrors) {
+                    changes.evidence.push(history::Change::ZcodeDetails(
+                        db.entry.history.key.clone(),
+                        details,
+                    ));
+                }
+            }
+        }
         for ((key, index), paired_db) in decisions {
             let projection = &mut self.pairs.get_mut(key).expect("reconciled group").mirrors[index];
+            if projection.pending
+                && paired_db
+                    .as_ref()
+                    .and_then(|id| self.booked.get(id))
+                    .is_some_and(|b| b.entry.retired.is_some())
+            {
+                projection.entry.retire();
+            }
             if projection.pending && paired_db.is_some() {
                 changes.duplicates += 1;
             }
             let was_counted = !projection.pending && projection.paired_db.is_none();
             let counted = paired_db.is_none();
-            if was_counted != counted {
+            if was_counted != counted && projection.entry.retired.is_none() {
                 let entries = if counted {
                     &mut changes.add
                 } else {
@@ -448,10 +594,37 @@ fn usage_columns(db: &Connection) -> rusqlite::Result<String> {
     } else {
         "NULL"
     };
+    // Optional fields vary across client versions. Select only columns
+    // explicitly present. A missing write counter never becomes zero.
+    let mut write = "NULL";
+    for column in [
+        "cache_write_input_tokens",
+        "cache_creation_input_tokens",
+        "cache_write_tokens",
+    ] {
+        if db.column_exists(None, "model_usage", column)? {
+            write = column;
+            break;
+        }
+    }
+    let optional = |column: &str| -> rusqlite::Result<String> {
+        Ok(if db.column_exists(None, "model_usage", column)? {
+            format!("model_usage.{column}")
+        } else if db.column_exists(None, "session", column)? {
+            format!("(SELECT s.{column} FROM session s WHERE s.id=model_usage.session_id)")
+        } else {
+            "NULL".into()
+        })
+    };
+    let (project, agent, cwd) = (
+        optional("project_id")?,
+        optional("agent_id")?,
+        optional("cwd")?,
+    );
     Ok(format!(
         "rowid,id,logical_request_id,attempt_index,session_id,turn_id,trace_id,
         provider_id,model_id,completed_at,input_tokens,output_tokens,cache_read_input_tokens,
-        computed_total_tokens,status,{span},{parent},{workflow},{started}"
+        computed_total_tokens,status,{span},{parent},{workflow},{started},{write},{project},{agent},{cwd}"
     ))
 }
 
@@ -589,6 +762,28 @@ fn decode(row: &rusqlite::Row<'_>, id: String) -> rusqlite::Result<Option<Record
     history.input = Some(input);
     history.output = Some(output);
     history.cache = cache;
+    let child = history.parent.is_some();
+    let details = history.details_mut();
+    details.complete = true;
+    details.raw_input = Some(input);
+    if let rusqlite::types::ValueRef::Integer(n) = row.get_ref(19)? {
+        details.cache_write = u64::try_from(n)
+            .ok()
+            .filter(|&n| n <= input - cache.unwrap_or(0));
+    }
+    let label = |index: usize| {
+        row.get_ref(index)
+            .ok()?
+            .as_str()
+            .ok()
+            .filter(|s| !s.is_empty())
+    };
+    details.project = label(22)
+        .and_then(super::dimensions::Project::directory)
+        .or_else(|| label(20).map(|id| super::dimensions::Project::opaque("zcode", id)));
+    details.agent = label(21)
+        .and_then(|id| super::dimensions::agent_id("zcode", id))
+        .or_else(|| child.then(|| "subagent".into()));
     let event = UsageEvent {
         ts_ms,
         model: model.unwrap_or_else(|| "unknown".into()),
